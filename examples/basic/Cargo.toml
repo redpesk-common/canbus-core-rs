@@ -1,0 +1,42 @@
+[package]
+name = "can-basic"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bitvec = { version = "1.0", default-features = false }
+bitflags = { version = "2"}
+lib_sockcan= {path ="../../sockcan"}
+log = "0.4"
+env_logger = "0.11"
+regex = "1"
+ratatui = "0.28"
+crossterm = "0.28"
+anyhow = "1"
+crossbeam-channel = "0.5"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+ctrlc = "3"
+
+[[bin]]
+name = "can-read"
+path = "src/read-can.rs"
+
+[[bin]]
+name = "can-read-tui"
+path = "src/read-can-tui.rs"
+
+[[bin]]
+name = "write-can"
+path = "src/write-can.rs"
+
+[[bin]]
+name = "load-can-dump"
+path = "src/load-can-dump.rs"
+
+[[bin]]
+name = "can-bmc"
+path = "src/read-bcm.rs"
+
+[[bin]]
+name = "can-j1939"
+path = "src/read-j1939.rs"

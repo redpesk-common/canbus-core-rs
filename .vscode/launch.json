@@ -1,0 +1,92 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "can-read",
+            "type": "lldb",
+            "preLaunchTask": "sockcan-native-compile",
+            "request": "launch",
+            "program": "${env:CARGO_TARGET_DIR}debug/can-read",
+            "env": {
+                "LD_LIBRARY_PATH": "/usr/local/lib64"
+            },
+            "args": [
+            ],
+            "cwd": "${workspaceFolder}",
+            "initCommands": [
+                "target stop-hook add -n _start -o continue",
+                "settings set target.disable-aslr false"
+            ]
+        },
+        {
+            "name": "can-bmc",
+            "type": "lldb",
+            "preLaunchTask": "sockcan-native-compile",
+            "request": "launch",
+            "program": "${env:CARGO_TARGET_DIR}debug/can-bmc",
+            "env": {
+                "LD_LIBRARY_PATH": "/usr/local/lib64"
+            },
+            "args": [
+            ],
+            "cwd": "${workspaceFolder}",
+            "initCommands": [
+                "target stop-hook add -n _start -o continue",
+                "settings set target.disable-aslr false"
+            ]
+        },
+        {
+            "name": "can-dbc",
+            "type": "lldb",
+            "preLaunchTask": "sockcan-native-compile",
+            "request": "launch",
+            "program": "${env:CARGO_TARGET_DIR}debug/can-dbc",
+            "env": {
+                "LD_LIBRARY_PATH": "/usr/local/lib64"
+            },
+            "args": [
+                "examples/dbc-log/simple.dbc",
+                "/tmp/dbc-autogen.rs"
+            ],
+            "cwd": "${workspaceFolder}",
+            "initCommands": [
+                "target stop-hook add -n _start -o continue",
+                "settings set target.disable-aslr false"
+            ]
+        },
+        {
+            "name": "can-display",
+            "type": "lldb",
+            "preLaunchTask": "sockcan-native-compile",
+            "request": "launch",
+            "program": "${env:CARGO_TARGET_DIR}debug/can-display",
+            "env": {
+                "LD_LIBRARY_PATH": "/usr/local/lib64"
+            },
+            "args": [
+            ],
+            "cwd": "${workspaceFolder}",
+            "initCommands": [
+                "target stop-hook add -n _start -o continue",
+                "settings set target.disable-aslr false"
+            ]
+        },
+        {
+            "name": "can-j1939",
+            "type": "lldb",
+            "preLaunchTask": "sockcan-native-compile",
+            "request": "launch",
+            "program": "${env:CARGO_TARGET_DIR}debug/can-j1939",
+            "env": {
+                "LD_LIBRARY_PATH": "/usr/local/lib64"
+            },
+            "args": [
+            ],
+            "cwd": "${workspaceFolder}",
+            "initCommands": [
+                "target stop-hook add -n _start -o continue",
+                "settings set target.disable-aslr false"
+            ]
+        },
+    ]
+}

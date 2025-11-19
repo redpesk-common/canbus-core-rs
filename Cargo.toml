@@ -1,0 +1,13 @@
+[workspace]
+
+members = [
+    "sockcan",
+    "examples/bms",
+    "examples/model3",
+    "examples/basic",
+]
+
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
