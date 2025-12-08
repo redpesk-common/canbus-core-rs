@@ -23,11 +23,11 @@ ctrlc = "3"
 dbcparser = { path = "../../../canforge-rs/dbcparser" }
 
 [[bin]]
-name = "can-bms"
+name = "bms-display"
 path = "src/bms-display.rs"
 
 [[bin]]
-name = "can-bms-tui"
+name = "bms-display-tui"
 path = "src/bms-display-tui.rs"
 
 #[[example]]
