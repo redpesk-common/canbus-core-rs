@@ -614,62 +614,69 @@ impl SockCanBmc for SockCanHandle {
     /// Blocks on a blocking socket until a message is available. On non-blocking sockets,
     /// follows the OS error/return semantics configured by the caller.
     fn get_bcm_frame(&self) -> SockBcmMsg {
-        // 1) Use a zero-initialized byte buffer; avoid `assume_init()` UB on uninitialized arrays.
-        let mut buffer: [u8; core::mem::size_of::<CanFdBcmOneMsg>()] =
-            [0u8; core::mem::size_of::<CanFdBcmOneMsg>()];
+        // Allocate an uninitialized byte buffer large enough for the largest BCM message.
+        // We deliberately avoid zero-initializing here to not pay the extra memset(),
+        // and we are careful to never read from bytes that were not written by recvmsg().
+        let mut storage =
+            core::mem::MaybeUninit::<[u8; core::mem::size_of::<CanFdBcmOneMsg>()]>::uninit();
 
-        // Read raw bytes from the socket into `buffer`
-        let info = self.get_raw_frame(&mut buffer);
+        // Safe: `get_raw_frame` treats this as an opaque byte buffer and writes into it.
+        let buffer: &mut [u8; core::mem::size_of::<CanFdBcmOneMsg>()] =
+            unsafe { &mut *storage.as_mut_ptr() };
 
-        // 2) Safely read the header (for opcode) from an unaligned byte buffer.
-        //    `read_unaligned` avoids undefined behavior due to potential misalignment.
+        // Read raw bytes from the socket into `buffer`.
+        let info = self.get_raw_frame(buffer);
+
+        // Precompute sizes in both usize (for copies) and isize (to compare with info.count).
+        let sz_hdr_usize = core::mem::size_of::<CanBcmHeader>();
+        let sz_std_usize = core::mem::size_of::<CanBcmOneMsg>();
+        let sz_fd_usize = core::mem::size_of::<CanFdBcmOneMsg>();
+
+        let sz_hdr = isize::try_from(sz_hdr_usize).unwrap_or(isize::MAX);
+        let sz_std = isize::try_from(sz_std_usize).unwrap_or(isize::MAX);
+        let sz_fd = isize::try_from(sz_fd_usize).unwrap_or(isize::MAX);
+
+        // If we didn't even get a full header, we can't safely decode anything.
+        if info.count < sz_hdr {
+            return SockBcmMsg {
+                opcode: CanBcmOpCode::Unknown,
+                frame: CanAnyFrame::Err(CanError::new("bcm-invalid-frame", cglue::get_perror())),
+                info,
+            };
+        }
+
+        let base = buffer.as_ptr();
+
+        // Now it's safe to read the header: we know at least `sz_hdr` bytes are initialized.
+        #[allow(clippy::cast_ptr_alignment)]
         let header_for_opcode: CanBcmHeader =
-            unsafe { core::ptr::read_unaligned((&raw const buffer).cast::<CanBcmHeader>()) };
+            unsafe { core::ptr::read_unaligned(base.cast::<CanBcmHeader>()) };
+
         let opcode = match CanBcmOpCode::from(header_for_opcode.0.opcode) {
             Ok(v) => v,
             Err(_) => CanBcmOpCode::Unknown,
         };
 
-        // Precompute expected sizes and convert to `isize` safely (avoid direct casts)
-        let sz_hdr = isize::try_from(core::mem::size_of::<CanBcmHeader>()).unwrap_or(isize::MAX);
-        let sz_std = isize::try_from(core::mem::size_of::<CanBcmOneMsg>()).unwrap_or(isize::MAX);
-        let sz_fd = isize::try_from(core::mem::size_of::<CanFdBcmOneMsg>()).unwrap_or(isize::MAX);
-
-        // 3) Decode the payload without violating alignment rules.
-        //    We either:
-        //    - copy the exact number of bytes into a `MaybeUninit<T>` with proper alignment,
-        //      then `assume_init()` (safe because we just wrote all bytes), OR
-        //    - read unaligned when we only need a small header field.
+        // Decode the payload without violating alignment rules.
         let can_any_frame = if info.count == sz_std {
             // Classic BCM one-message (non-FD). Copy into properly aligned storage.
             let mut tmp = core::mem::MaybeUninit::<CanBcmOneMsg>::uninit();
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    (&raw const buffer).cast::<u8>(),
-                    tmp.as_mut_ptr().cast::<u8>(),
-                    core::mem::size_of::<CanBcmOneMsg>(),
-                );
-                // Now it is initialized with valid bytes from the socket.
+                core::ptr::copy_nonoverlapping(base, tmp.as_mut_ptr().cast::<u8>(), sz_std_usize);
                 let one_msg = tmp.assume_init();
-                // Get a pointer to the embedded CAN frame in the aligned struct
                 CanAnyFrame::from((&raw const one_msg.0.frame).cast::<CanFrameRaw>())
             }
         } else if info.count == sz_fd {
             // FD BCM one-message. Same strategy as above.
             let mut tmp = core::mem::MaybeUninit::<CanFdBcmOneMsg>::uninit();
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    (&raw const buffer).cast::<u8>(),
-                    tmp.as_mut_ptr().cast::<u8>(),
-                    core::mem::size_of::<CanFdBcmOneMsg>(),
-                );
+                core::ptr::copy_nonoverlapping(base, tmp.as_mut_ptr().cast::<u8>(), sz_fd_usize);
                 let one_msg = tmp.assume_init();
                 CanAnyFrame::from((&raw const one_msg.0.frame).cast::<CanFdFrameRaw>())
             }
         } else if info.count == sz_hdr {
-            // Only a header received — read unaligned to extract `can_id`.
-            let header: CanBcmHeader =
-                unsafe { core::ptr::read_unaligned((&raw const buffer).cast::<CanBcmHeader>()) };
+            // Only a header received — reuse the header we already read.
+            let header = header_for_opcode;
             CanAnyFrame::None(header.0.can_id)
         } else {
             // Unexpected size — return an error frame.
