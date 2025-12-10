@@ -2,6 +2,7 @@
 name = "can-bms"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 
 [dependencies]
 bitvec = { version = "1.0", default-features = false }
