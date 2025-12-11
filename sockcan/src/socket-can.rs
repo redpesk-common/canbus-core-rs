@@ -712,6 +712,39 @@ impl CanIFaceFrom<u32> for SockCanHandle {
     }
 }
 
+/// Classify a raw buffer coming from the CAN socket into a `CanAnyFrame`.
+///
+/// This helper does **not** perform any I/O by itself; it only interprets
+/// `buffer[..count]` as either a classical CAN frame, a CAN FD frame, or an error.
+///
+/// # Parameters
+/// - `buffer`: raw bytes previously read from the socket.
+/// - `count`: number of bytes effectively read (as returned by `read`/`recv`).
+///
+/// # Returns
+/// - `CanAnyFrame::RawStd` if the size matches a `CanFrameRaw`
+/// - `CanAnyFrame::RawFd` if the size matches a `CanFdFrameRaw`
+/// - `CanAnyFrame::Err` otherwise.
+fn classify_raw_frame(buffer: &[u8], count: isize) -> CanAnyFrame {
+    let std_sz = isize::try_from(core::mem::size_of::<CanFrameRaw>()).unwrap_or(isize::MAX);
+    let fd_sz = isize::try_from(core::mem::size_of::<CanFdFrameRaw>()).unwrap_or(isize::MAX);
+
+    if count == std_sz && buffer.len() >= core::mem::size_of::<CanFrameRaw>() {
+        // SAFETY: `buffer` is at least the size of `CanFrameRaw`.
+        // We treat it as a pointer to a single `CanFrameRaw` and use the
+        // existing `From<*const CanFrameRaw>` implementation, which copies
+        // the underlying bytes.
+        let ptr = buffer.as_ptr().cast::<CanFrameRaw>();
+        CanAnyFrame::from(ptr)
+    } else if count == fd_sz && buffer.len() >= core::mem::size_of::<CanFdFrameRaw>() {
+        // SAFETY: same rationale as above, but for `CanFdFrameRaw`.
+        let ptr = buffer.as_ptr().cast::<CanFdFrameRaw>();
+        CanAnyFrame::from(ptr)
+    } else {
+        CanAnyFrame::Err(CanError::new("can-invalid-frame", cglue::get_perror()))
+    }
+}
+
 impl SockCanHandle {
     /// Opens a RAW CAN socket on the specified CAN interface.
     ///
@@ -1079,27 +1112,13 @@ impl SockCanHandle {
     }
 
     pub fn get_any_frame(&self) -> CanAnyFrame {
-        #[allow(invalid_value)]
-        let buffer = [0u8; cglue::can_MTU_x_FD_MTU as usize];
+        let mut buffer = [0u8; cglue::can_MTU_x_FD_MTU as usize];
+
         let count = unsafe {
-            cglue::read(
-                self.sockfd,
-                (&raw const buffer).cast::<std::ffi::c_void>().cast_mut(),
-                cglue::can_MTU_x_FD_MTU as usize,
-            )
+            cglue::read(self.sockfd, buffer.as_mut_ptr().cast::<std::ffi::c_void>(), buffer.len())
         };
 
-        let sz_std = isize::try_from(std::mem::size_of::<CanFrameRaw>()).unwrap_or(isize::MAX);
-        let sz_fd = isize::try_from(std::mem::size_of::<CanFdFrameRaw>()).unwrap_or(isize::MAX);
-
-        #[allow(clippy::cast_ptr_alignment)]
-        if count == sz_std {
-            CanAnyFrame::from((&raw const buffer).cast::<CanFrameRaw>())
-        } else if count == sz_fd {
-            CanAnyFrame::from((&raw const buffer).cast::<CanFdFrameRaw>())
-        } else {
-            CanAnyFrame::Err(CanError::new("can-invalid-frame", cglue::get_perror()))
-        }
+        classify_raw_frame(&buffer[..], count)
     }
 
     pub fn get_raw_frame(&self, buffer: &mut [u8]) -> CanRecvInfo {
@@ -1385,5 +1404,216 @@ impl SockCanFilter {
             return Err(CanError::new("fail-socketcan-bind", cglue::get_perror()));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_frame_builds_classic_frame_with_correct_fields() {
+        // Given an 11-bit standard CAN identifier and an 8-byte payload
+        let id: u32 = 0x123;
+        let data: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+
+        let frame =
+            generate_frame(id, &data[..]).expect("classic CAN frame should be built successfully");
+
+        match frame {
+            CanAnyFrame::RawStd(raw) => {
+                // Underlying C frame
+                let inner = raw.0;
+
+                // ID must be normalized by normalize_can_id
+                let expected_id = normalize_can_id(id);
+                assert_eq!(
+                    inner.can_id, expected_id,
+                    "CAN ID should be normalized for classic frames"
+                );
+
+                // DLC/length must match payload length (0..=8):
+                // use the safe accessor instead of touching the union directly
+                let len = raw.get_len() as usize;
+                assert_eq!(
+                    len,
+                    data.len(),
+                    "DLC/len should match the payload size for classic frames"
+                );
+
+                // Only the first `len` bytes are considered payload
+                assert_eq!(
+                    &inner.data[..len],
+                    &data[..],
+                    "payload bytes should match the input buffer"
+                );
+            },
+            _ => panic!("expected CanAnyFrame::RawStd for payload <= 8 bytes"),
+        }
+    }
+
+    #[test]
+    fn generate_frame_builds_fd_frame_with_correct_fields() {
+        // Given a payload > 8 bytes, generate_frame must build a CAN FD frame
+        let id: u32 = 0x123;
+        let data: [u8; 12] = [0xAA; 12];
+
+        let frame =
+            generate_frame(id, &data[..]).expect("FD frame should be built for len > 8 bytes");
+
+        match frame {
+            CanAnyFrame::RawFd(raw_fd) => {
+                let inner = raw_fd.0;
+
+                // ID must also be normalized
+                let expected_id = normalize_can_id(id);
+                assert_eq!(
+                    inner.can_id, expected_id,
+                    "CAN FD ID should be normalized by normalize_can_id"
+                );
+
+                // FD length must match payload length (0..=64)
+                let len = inner.len as usize;
+                assert_eq!(len, data.len(), "FD length field must match the payload size");
+
+                // Only the first `len` bytes are the actual payload
+                assert_eq!(
+                    &inner.data[..len],
+                    &data[..],
+                    "FD payload bytes should match the input buffer"
+                );
+            },
+            _ => panic!("expected CanAnyFrame::RawFd for payload > 8 bytes"),
+        }
+    }
+
+    #[test]
+    fn generate_frame_errors_for_payload_beyond_fd_limit() {
+        // 65 bytes is above the CAN FD payload limit (64 bytes)
+        let id: u32 = 0x123;
+        let data = [0u8; 65];
+
+        let res = generate_frame(id, &data[..]);
+
+        assert!(res.is_err(), "generate_frame must return Err when payload length > 64 bytes");
+    }
+
+    #[test]
+    fn build_std_frame_rejects_payload_beyond_classic_limit() {
+        // This directly tests the internal helper: > 8 bytes should be rejected
+        let id: u32 = 0x123;
+        let data = [0u8; 9];
+
+        let res = build_std_frame(id, &data[..]);
+
+        assert!(res.is_err(), "build_std_frame must return Err when payload length > 8 bytes");
+    }
+
+    #[test]
+    fn classify_raw_frame_on_std_buffer_returns_rawstd() {
+        // Build a classical CAN frame using the public constructor.
+        let id: u32 = 0x123;
+        let data: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let raw = CanFrameRaw::new(id, data.len() as u8, 0, 0, data);
+
+        let sz = core::mem::size_of::<CanFrameRaw>();
+        let mut buffer = vec![0u8; sz];
+
+        // SAFETY: we copy the well-formed `CanFrameRaw` into a byte buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                &raw as *const CanFrameRaw as *const u8,
+                buffer.as_mut_ptr(),
+                sz,
+            );
+        }
+
+        let count = isize::try_from(sz).expect("size fits in isize");
+        let frame = classify_raw_frame(&buffer[..], count);
+
+        match frame {
+            CanAnyFrame::RawStd(decoded) => {
+                // Check that ID and length are preserved
+                assert_eq!(decoded.get_len() as usize, data.len());
+                assert_eq!(
+                    decoded.get_id(),
+                    id,
+                    "decoded classical frame must preserve the original identifier"
+                );
+                assert_eq!(
+                    &decoded.get_data()[..data.len()],
+                    &data[..],
+                    "decoded payload must match the original"
+                );
+            },
+            _ => panic!("expected RawStd from classify_raw_frame for classical CAN buffer"),
+        }
+    }
+
+    #[test]
+    fn classify_raw_frame_on_fd_buffer_returns_rawfd() {
+        // Build a CAN FD frame using the public constructor.
+        let id: u32 = 0x18DAF110;
+        let mut data = [0u8; 64];
+        let payload: [u8; 12] = [0xAA; 12];
+        data[..payload.len()].copy_from_slice(&payload);
+
+        let raw_fd = CanFdFrameRaw::new(id, payload.len() as u8, 0, 0, 0, data);
+
+        let sz = core::mem::size_of::<CanFdFrameRaw>();
+        let mut buffer = vec![0u8; sz];
+
+        // SAFETY: copy the well-formed `CanFdFrameRaw` into the byte buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                &raw_fd as *const CanFdFrameRaw as *const u8,
+                buffer.as_mut_ptr(),
+                sz,
+            );
+        }
+
+        let count = isize::try_from(sz).expect("size fits in isize");
+        let frame = classify_raw_frame(&buffer[..], count);
+
+        match frame {
+            CanAnyFrame::RawFd(decoded) => {
+                assert_eq!(
+                    decoded.get_len() as usize,
+                    payload.len(),
+                    "decoded FD length must match the original payload length"
+                );
+                assert_eq!(
+                    decoded.get_id(),
+                    id,
+                    "decoded FD identifier must match the original raw identifier"
+                );
+                assert_eq!(
+                    &decoded.get_data()[..payload.len()],
+                    &payload[..],
+                    "decoded FD payload must match the original"
+                );
+            },
+            _ => panic!("expected RawFd from classify_raw_frame for CAN FD buffer"),
+        }
+    }
+
+    #[test]
+    fn classify_raw_frame_with_invalid_size_returns_error() {
+        // Build a buffer with an invalid size (neither classic nor FD).
+        let buffer = [0xFFu8; 3];
+        let count = isize::try_from(buffer.len()).expect("size fits in isize");
+
+        let frame = classify_raw_frame(&buffer[..], count);
+
+        match frame {
+            CanAnyFrame::Err(err) => {
+                let msg = format!("{err}");
+                assert!(
+                    msg.contains("can-invalid-frame"),
+                    "error should mention 'can-invalid-frame', got: {msg}"
+                );
+            },
+            _ => panic!("expected Err(CanError) for invalid frame size"),
+        }
     }
 }

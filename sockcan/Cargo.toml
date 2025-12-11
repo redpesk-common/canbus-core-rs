@@ -33,3 +33,11 @@ path = "src/sockcan-lib.rs"
 
 [features]
 default = ["serde","serde_json"]
+
+[dev-dependencies]
+criterion = { version = "0.7", features = ["html_reports"] }
+proptest = "1"
+
+[[bench]]
+name = "frame_generation"
+harness = false
