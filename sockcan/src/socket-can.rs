@@ -1122,20 +1122,35 @@ impl SockCanHandle {
         classify_raw_frame(&buffer[..], count)
     }
 
+    /// Low-level receive helper reading a raw CAN/CAN FD frame into `buffer`
+    /// and returning metadata about the receive operation.
+    ///
+    /// This function:
+    /// - calls `recvmsg()` on the underlying socket,
+    /// - fills the caller-provided `buffer` with the received bytes,
+    /// - extracts the interface index, timestamp, and optional J1939 metadata
+    ///   from the ancillary data (control messages),
+    /// - and reports the outcome in a `CanRecvInfo` structure.
+    ///
+    /// It does **not** attempt to interpret the payload as a CAN frame;
+    /// higher-level helpers (e.g. `get_can_frame` / `classify_raw_frame`) are
+    /// responsible for decoding the raw bytes into `CanAnyFrame`.
     pub fn get_raw_frame(&self, buffer: &mut [u8]) -> CanRecvInfo {
-        let mut info: CanRecvInfo = unsafe { mem::zeroed::<CanRecvInfo>() };
-        let _size = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
-
+        // These are C-ABI types coming from the bindings; zero-initialization is
+        // correct and required by the kernel for recvmsg()/CMSG parsing.
         let mut control: cglue::can_stamp_msg = unsafe { std::mem::zeroed() };
         let mut canaddr: cglue::sockaddr_can = unsafe { std::mem::zeroed() };
         let mut msg_hdr: cglue::msghdr = unsafe { std::mem::zeroed() };
 
         msg_hdr.msg_flags = 0;
+
+        // I/O vector describing the user buffer where payload bytes will be stored.
         let mut iov = cglue::iovec { iov_base: buffer.as_mut_ptr().cast(), iov_len: buffer.len() };
 
         msg_hdr.msg_iov = core::ptr::addr_of_mut!(iov);
         msg_hdr.msg_iovlen = 1;
 
+        // Name (sockaddr_can) and control (timestamp/J1939 ancillary data) setup.
         msg_hdr.msg_namelen =
             cglue::socklen_t::try_from(std::mem::size_of::<cglue::sockaddr_can>())
                 .unwrap_or(u32::MAX);
@@ -1143,27 +1158,35 @@ impl SockCanHandle {
         msg_hdr.msg_control = core::ptr::addr_of_mut!(control).cast::<std::ffi::c_void>();
         msg_hdr.msg_controllen = std::mem::size_of::<cglue::can_stamp_msg>();
 
-        info.count = unsafe {
+        // === Single unsafe syscall: recvmsg() reads into `buffer` and fills `msg_hdr`. ===
+        let count = unsafe {
             cglue::recvmsg(self.sockfd, (&raw const msg_hdr).cast::<cglue::msghdr>().cast_mut(), 0)
         };
 
-        if msg_hdr.msg_namelen
-            >= cglue::socklen_t::try_from(core::mem::size_of::<cglue::sockaddr_can>())
-                .unwrap_or(u32::MAX)
-        {
-            info.iface = canaddr.can_ifindex;
+        // Interface index: if the kernel filled the sockaddr, we can trust can_ifindex.
+        let namelen_min = cglue::socklen_t::try_from(core::mem::size_of::<cglue::sockaddr_can>())
+            .unwrap_or(u32::MAX);
+        let mut iface_index =
+            if msg_hdr.msg_namelen >= namelen_min { canaddr.can_ifindex } else { 0 };
+
+        // On I/O error, return early with an error-typed CanRecvInfo.
+        if count < 0 {
+            return CanRecvInfo {
+                proto: CanProtoInfo::Error(CanError::new("can_read_frame", cglue::get_perror())),
+                stamp: 0,
+                count,
+                iface: iface_index,
+            };
         }
 
-        if info.count < 0 {
-            info.proto = CanProtoInfo::Error(CanError::new("can_read_frame", cglue::get_perror()));
-            return info;
-        }
+        // Values that will be filled from ancillary data (timestamps, J1939 info).
+        let mut stamp: u64 = 0;
+        let mut proto = CanProtoInfo::None;
 
         // ref: https://github.com/torvalds/linux/blob/master/tools/testing/selftests/net/timestamping.c
-        //let mut cmsg = unsafe { cglue::CMSG_FIRSTHDR(&raw const msg_hdr) };
         let mut safe_msg = cglue::CMSG_FIRSTHDR(&raw const msg_hdr);
 
-        // Convert constants to i32 once, outside the loop.
+        // Convert constants once (outside the loop) for clarity and to avoid duplication.
         let sol_socket: i32 = i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX);
         let so_timestamping: i32 =
             i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPING).unwrap_or(i32::MAX);
@@ -1180,12 +1203,17 @@ impl SockCanHandle {
         let scm_dest_name: i32 =
             i32::try_from(cglue::can_J1939_x_SCM_DEST_NAME).unwrap_or(i32::MAX);
 
+        // Walk the control message chain and extract:
+        // - timestamp information (SO_TIMESTAMP / SO_TIMESTAMPNS / SO_TIMESTAMPING),
+        // - optional J1939 metadata (source/destination, PGN).
         while !safe_msg.is_null() {
             let c_msg = unsafe { &*safe_msg };
 
             if c_msg.cmsg_level == sol_socket {
                 let ctype = c_msg.cmsg_type;
 
+                // Newer timestamping APIs: we read a `timespec` and keep your existing
+                // microsecond-style scaling (sec * 1_000_000 + nsec).
                 if ctype == so_timestamping || ctype == so_timestamp_new || ctype == so_timestampns
                 {
                     let ts = unsafe {
@@ -1193,25 +1221,26 @@ impl SockCanHandle {
                     };
                     let sec = u64::try_from(ts.tv_sec).unwrap_or(0);
                     let nsec = u64::try_from(ts.tv_nsec).unwrap_or(0);
-                    info.stamp = sec.saturating_mul(1_000_000).saturating_add(nsec);
+                    stamp = sec.saturating_mul(1_000_000).saturating_add(nsec);
                     break;
                 } else if ctype == so_timestamp {
+                    // Legacy timeval-based timestamp: sec * 1_000_000 + usec
                     let tv = unsafe {
                         core::ptr::read_unaligned(cglue::CMSG_DATA(c_msg).cast::<cglue::timeval>())
                     };
                     let sec = u64::try_from(tv.tv_sec).unwrap_or(0);
                     let usec = u64::try_from(tv.tv_usec).unwrap_or(0);
-                    info.stamp = sec.saturating_mul(1_000_000).saturating_add(usec);
+                    stamp = sec.saturating_mul(1_000_000).saturating_add(usec);
                     break;
                 }
             } else if c_msg.cmsg_level == sol_can_j1939 {
-                info.iface = canaddr.can_ifindex;
+                // J1939 ancillary data: we consider the sockaddr_can valid and
+                // reuse its interface index.
+                iface_index = canaddr.can_ifindex;
 
-                let j1939_src = unsafe {
-                    CanJ1939Header {
-                        name: canaddr.can_addr.j1939.name,
-                        addr: canaddr.can_addr.j1939.addr,
-                    }
+                let j1939_src = CanJ1939Header {
+                    name: unsafe { canaddr.can_addr.j1939.name },
+                    addr: unsafe { canaddr.can_addr.j1939.addr },
                 };
                 let mut j1939_dst = CanJ1939Header { name: 0, addr: 0 };
 
@@ -1225,16 +1254,18 @@ impl SockCanHandle {
                     j1939_dst.name = name;
                 }
 
-                info.proto = CanProtoInfo::J1939(CanJ1939Info {
+                proto = CanProtoInfo::J1939(CanJ1939Info {
                     src: j1939_src,
                     dst: j1939_dst,
                     pgn: unsafe { canaddr.can_addr.j1939.pgn },
                 });
             }
 
+            // Advance to the next control message in the chain.
             safe_msg = cglue::CMSG_NXTHDR(&raw const msg_hdr, core::ptr::from_ref(c_msg));
         }
-        info
+
+        CanRecvInfo { proto, stamp, count, iface: iface_index }
     }
 
     pub fn get_can_frame(&self) -> SockCanMsg {

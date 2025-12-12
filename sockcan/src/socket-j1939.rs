@@ -13,7 +13,9 @@
  *    https://www.engr.colostate.edu/~jdaily/J1939/candata.html
  *
 */
-use log::{debug, warn};
+#[cfg(debug_assertions)]
+use log::debug;
+use log::warn;
 
 use super::cglue;
 use crate::prelude::*;
