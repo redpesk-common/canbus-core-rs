@@ -46,23 +46,21 @@ fn build_std_frame(id: u32, data: &[u8]) -> Result<cglue::can_frame, CanError> {
         return Err(CanError::new("can-build-std", "payload > 8 bytes; use FD"));
     }
 
-    // Zero-init then fill only the relevant fields.
     let mut f: cglue::can_frame = unsafe { mem::zeroed() };
     f.can_id = normalize_can_id(id);
 
-    // Safe cast: data.len() <= 8 < 256 by the check above.
-    f.__bindgen_anon_1.len = data.len() as u8;
+    // data.len() <= 8 garanti par le check ci-dessus
+    let len_u8 = u8::try_from(data.len()).unwrap_or(8);
+    f.__bindgen_anon_1.len = len_u8;
 
-    // Copy payload (remaining bytes already zeroed)
-    let len = data.len();
-    if len > 0 {
-        f.data[..len].copy_from_slice(data);
-    }
+    // Copie compacte et potentiellement mieux optimisée que la boucle manuelle
+    f.data[..data.len()].copy_from_slice(data);
 
     Ok(f)
 }
 
 /// Build a CAN FD frame (0..=64 bytes)
+#[inline]
 fn build_fd_frame(id: u32, data: &[u8], flags: u8) -> Result<cglue::canfd_frame, CanError> {
     if data.len() > 64 {
         return Err(CanError::new("can-build-fd", "payload > 64 bytes"));
@@ -71,14 +69,12 @@ fn build_fd_frame(id: u32, data: &[u8], flags: u8) -> Result<cglue::canfd_frame,
     let mut f: cglue::canfd_frame = unsafe { mem::zeroed() };
     f.can_id = normalize_can_id(id);
 
-    // Safe cast: data.len() <= 64 < 256 by the check above.
-    f.len = data.len() as u8;
+    let len_u8 = u8::try_from(data.len()).unwrap_or(64);
+    f.len = len_u8;
     f.flags = flags;
 
-    let len = data.len();
-    if len > 0 {
-        f.data[..len].copy_from_slice(data);
-    }
+    // data.len() <= 64 garanti par le check ci-dessus
+    f.data[..data.len()].copy_from_slice(data);
 
     Ok(f)
 }
