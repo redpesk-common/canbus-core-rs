@@ -1087,8 +1087,12 @@ impl SockCanHandle {
 
     /// Enables kernel error monitoring on the RAW CAN socket using `mask`.
     ///
-    /// Sets the CAN error-mask so that error frames matching `mask` are reported
-    /// by the socket (e.g., bus-off, error-passive, tx-timeout).
+    /// Internally this configures the CAN RAW error filter (`CAN_RAW_ERR_FILTER`)
+    /// so that error frames matching the provided bitmask are delivered on this
+    /// socket (e.g. bus-off, tx-timeout, bus error).
+    ///
+    /// The numeric value used here (2) is the stable Linux UAPI constant:
+    ///   `#define CAN_RAW_ERR_FILTER 2` (see `include/uapi/linux/can/raw.h`).
     ///
     /// # Parameters
     /// - `mask`: Bitmask of error conditions to monitor (see `CanErrorMask`).
@@ -1098,17 +1102,22 @@ impl SockCanHandle {
     ///
     /// # Errors
     /// Returns a `CanError` if:
-    /// - the underlying `setsockopt` call fails (e.g., due to insufficient
-    ///   privileges, invalid arguments, or lack of kernel support);
-    /// - the provided mask is empty/invalid for this platform;
-    /// - the socket handle is not a valid CAN RAW socket;
-    /// - the size of the option value does not match what the kernel expects.
+    /// - the underlying `setsockopt` call fails (insufficient privileges,
+    ///   unsupported option, invalid descriptor, etc.);
+    /// - the socket handle is not a valid CAN RAW socket.
     pub fn set_monitoring(&mut self, mask: &CanErrorMask) -> Result<&mut Self, CanError> {
-        let flag = mask.bits();
-        let level = i32::try_from(cglue::can_RAW_x_SOL_CAN_RAW).unwrap_or(i32::MAX);
-        let optname = i32::try_from(mask.bits()).unwrap_or(i32::MAX);
+        // Linux UAPI: include/uapi/linux/can/raw.h
+        //   #define CAN_RAW_FILTER     1
+        //   #define CAN_RAW_ERR_FILTER 2
+        // Your bindings expose CAN_RAW_FILTER, but not CAN_RAW_ERR_FILTER,
+        // so we fallback to the well-defined numeric constant here.
+        const CAN_RAW_ERR_FILTER: i32 = 2;
 
-        setsockopt_value(self.sockfd, level, optname, &flag, "can-setsock-err-fail")?;
+        let err_mask = mask.bits();
+        let level = i32::try_from(cglue::can_RAW_x_SOL_CAN_RAW).unwrap_or(i32::MAX);
+        let optname = CAN_RAW_ERR_FILTER;
+
+        setsockopt_value(self.sockfd, level, optname, &err_mask, "can-setsock-err-fail")?;
         Ok(self)
     }
 
@@ -1268,39 +1277,40 @@ impl SockCanHandle {
         CanRecvInfo { proto, stamp, count, iface: iface_index }
     }
 
+    /// High-level receive helper returning a decoded CAN/CAN FD frame
+    /// together with interface index and timestamp.
+    ///
+    /// Internally this function:
+    /// - calls [`get_raw_frame`] to perform the actual `recvmsg()` into a
+    ///   stack-allocated buffer,
+    /// - classifies the payload as Classical CAN, CAN FD, or error using
+    ///   [`classify_raw_frame`],
+    /// - and wraps the result in a [`SockCanMsg`] (frame + iface + stamp).
+    ///
+    /// Any I/O failure will be reflected as `CanAnyFrame::Err` with the
+    /// original error propagated from [`get_raw_frame`], if available.
     pub fn get_can_frame(&self) -> SockCanMsg {
+        // Temporary buffer large enough for both classic and FD frames.
         let mut buffer: [u8; cglue::can_MTU_x_FD_MTU as usize] =
             [0u8; cglue::can_MTU_x_FD_MTU as usize];
+
+        // Low-level receive: fills `buffer` and returns metadata (iface, stamp, count, proto).
         let info = self.get_raw_frame(&mut buffer);
 
-        let std_sz = isize::try_from(core::mem::size_of::<CanFrameRaw>()).unwrap_or(isize::MAX);
-        let fd_sz = isize::try_from(core::mem::size_of::<CanFdFrameRaw>()).unwrap_or(isize::MAX);
-        let can_any_frame = if info.count == std_sz {
-            let mut tmp = core::mem::MaybeUninit::<CanFrameRaw>::uninit();
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    buffer.as_ptr(),
-                    tmp.as_mut_ptr().cast::<u8>(),
-                    core::mem::size_of::<CanFrameRaw>(),
-                );
-                CanAnyFrame::RawStd(tmp.assume_init())
-            }
-        } else if info.count == fd_sz {
-            let mut tmp = core::mem::MaybeUninit::<CanFdFrameRaw>::uninit();
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    buffer.as_ptr(),
-                    tmp.as_mut_ptr().cast::<u8>(),
-                    core::mem::size_of::<CanFdFrameRaw>(),
-                );
-                CanAnyFrame::RawFd(tmp.assume_init())
+        // On I/O error, prefer the error reported by `get_raw_frame` (if any).
+        let frame = if info.count < 0 {
+            match info.proto {
+                CanProtoInfo::Error(e) => CanAnyFrame::Err(e),
+                _ => CanAnyFrame::Err(CanError::new("can-read-fail", cglue::get_perror())),
             }
         } else {
-            CanAnyFrame::Err(CanError::new("can-invalid-frame", cglue::get_perror()))
+            // Normal path: classify `buffer[..count]` as Std / FD / invalid.
+            classify_raw_frame(&buffer[..], info.count)
         };
 
-        SockCanMsg { frame: can_any_frame, iface: info.iface, stamp: info.stamp }
+        SockCanMsg { frame, iface: info.iface, stamp: info.stamp }
     }
+
     /// Low-level send for Classical CAN
     pub fn send_std(&self, id: u32, data: &[u8]) -> Result<(), CanError> {
         let frame = build_std_frame(id, data)?;
