@@ -49,11 +49,11 @@ fn build_std_frame(id: u32, data: &[u8]) -> Result<cglue::can_frame, CanError> {
     let mut f: cglue::can_frame = unsafe { mem::zeroed() };
     f.can_id = normalize_can_id(id);
 
-    // data.len() <= 8 garanti par le check ci-dessus
+    // data.len() <= 8 is guaranteed by the check above.
     let len_u8 = u8::try_from(data.len()).unwrap_or(8);
     f.__bindgen_anon_1.len = len_u8;
 
-    // Copie compacte et potentiellement mieux optimisée que la boucle manuelle
+    // Compact copy that is typically better optimized than a manual loop.
     f.data[..data.len()].copy_from_slice(data);
 
     Ok(f)
@@ -73,7 +73,7 @@ fn build_fd_frame(id: u32, data: &[u8], flags: u8) -> Result<cglue::canfd_frame,
     f.len = len_u8;
     f.flags = flags;
 
-    // data.len() <= 64 garanti par le check ci-dessus
+    // data.len() <= 64 is guaranteed by the check above.
     f.data[..data.len()].copy_from_slice(data);
 
     Ok(f)
@@ -158,7 +158,8 @@ impl CanFrameRaw {
     /// > (`CAN_EFF_FLAG`, i.e. `0x8000_0000`) yourself. For 11-bit standard IDs,
     /// > keep that flag cleared.
     ///
-    /// # Parameters/// Constructs a classical CAN (2.0) frame wrapper from raw fields.
+    /// # Parameters
+    /// Constructs a classical CAN (2.0) frame wrapper from raw fields.
     ///
     /// This initializes an underlying `cglue::can_frame` with the given CAN
     /// identifier and an **explicit payload length** (`len`, 0..=8). The `data`
@@ -191,7 +192,8 @@ impl CanFrameRaw {
     ///
     /// # Example
     /// ```rust,ignore
-    /// // Exemple illustratif (ignoré par rustdoc) :
+    /// // Self-contained example (ignored by rustdoc):
+    /// use sockcan::prelude::CanFrameRaw;
     /// use sockcan::prelude::CanFrameRaw
     /// const CAN_EFF_FLAG: u32 = 0x8000_0000;
     ///
@@ -222,7 +224,7 @@ impl CanFrameRaw {
     ///
     /// # Example
     /// ```rust,ignore
-    /// // Exemple illustratif (ignoré par rustdoc) :
+    /// // Self-contained example (ignored by rustdoc):
     /// use sockcan::prelude::CanFrameRaw;
     /// const CAN_EFF_FLAG: u32 = 0x8000_0000;
     ///
@@ -244,12 +246,19 @@ impl CanFrameRaw {
             __bindgen_anon_1: cglue::can_frame__bindgen_ty_1 { len },
         })
     }
+
+    /// Creates an "empty" Classical CAN frame with the given identifier and
+    /// zeroed payload/DLC fields.
+    ///
+    /// This is equivalent to calling `CanFrameRaw::new(canid, 0, 0, 0, [0; 8])`
+    /// but expressed as a dedicated convenience constructor.
     #[must_use]
     pub fn empty(canid: u32) -> Self {
-        let mut frame: CanFrameRaw = unsafe { mem::zeroed::<Self>() };
-        frame.0.can_id = canid;
-        frame
+        // Safe: `len = 0` and a fully zeroed data buffer is a valid classical
+        // CAN frame. Flags in `canid` are taken as-is, just like in `new`.
+        Self::new(canid, 0, 0, 0, [0u8; 8])
     }
+
     #[must_use]
     pub fn as_ptr(&self) -> *mut std::ffi::c_void {
         (&raw const self.0).cast::<std::ffi::c_void>().cast_mut()
@@ -312,7 +321,7 @@ impl CanFdFrameRaw {
     /// let data = [0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08, 0x09,0x0A,0x0B,0x0C,
     ///             0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
     ///             0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
-    /// let flags: u8 = 0; // pas de BRS/ESI dans l'exemple
+    /// let flags: u8 = 0; // no BRS/ESI in this example.
     /// let f_fd = CanFdFrameRaw::new(ext_id, 12, flags, 0, 0, data);
     ///
     /// // Standard FD frame (no EFF flag), 3-byte payload, no BRS
@@ -340,11 +349,16 @@ impl CanFdFrameRaw {
         })
     }
 
+    /// Creates an "empty" CAN FD frame with the given identifier, zero DLC,
+    /// zero flags and a fully zeroed payload.
+    ///
+    /// This is a convenience wrapper around `CanFdFrameRaw::new` and avoids
+    /// relying on `mem::zeroed::<Self>()`.
     #[must_use]
     pub fn empty(canid: u32) -> Self {
-        let mut frame: CanFdFrameRaw = unsafe { mem::zeroed::<Self>() };
-        frame.0.can_id = canid;
-        frame
+        // Safe: `len = 0` and a fully zeroed buffer is a valid CAN FD frame.
+        // Flags and reserved fields are explicitly set to 0.
+        Self::new(canid, 0, 0, 0, 0, [0u8; 64])
     }
 
     #[must_use]
@@ -502,8 +516,8 @@ impl From<*const CanFrameRaw> for CanAnyFrame {
 }
 
 impl From<*const CanFdFrameRaw> for CanAnyFrame {
-    // La signature de `From::from` ne peut pas être `unsafe`, on documente
-    // et on désactive localement l’avertissement Clippy.
+    // The signature of `From::from` cannot be `unsafe`, so we document the
+    // expectations and locally disable the relevant Clippy warning.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     fn from(src: *const CanFdFrameRaw) -> Self {
         let dst = unsafe {
@@ -688,10 +702,10 @@ impl CanIFaceFrom<&str> for SockCanHandle {
         let iname = iface.as_bytes();
 
         for (idx, &b) in iname.iter().take(cglue::can_SOCK_x_IFACE_LEN as usize).enumerate() {
-            // Évite cast_possible_wrap: on borne aux valeurs ASCII sûres
+            // Avoid `cast_possible_wrap`: clamp to a safe ASCII range when casting.
             let ch: c_char = match i8::try_from(b) {
                 Ok(v) => v as c_char,
-                Err(_) => 0 as c_char, // ou `continue` si tu préfères ignorer
+                Err(_) => 0 as c_char,
             };
 
             unsafe {
