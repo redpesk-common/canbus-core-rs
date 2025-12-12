@@ -49,28 +49,37 @@ fn build_std_frame(id: u32, data: &[u8]) -> Result<cglue::can_frame, CanError> {
     // Zero-init then fill only the relevant fields.
     let mut f: cglue::can_frame = unsafe { mem::zeroed() };
     f.can_id = normalize_can_id(id);
-    // Classical CAN length (DLC) is stored in the anonymous union field `len`
-    f.__bindgen_anon_1.len = u8::try_from(data.len()).unwrap_or(8);
+
+    // Safe cast: data.len() <= 8 < 256 by the check above.
+    f.__bindgen_anon_1.len = data.len() as u8;
+
     // Copy payload (remaining bytes already zeroed)
-    for (i, b) in data.iter().enumerate() {
-        f.data[i] = *b;
+    let len = data.len();
+    if len > 0 {
+        f.data[..len].copy_from_slice(data);
     }
+
     Ok(f)
 }
 
 /// Build a CAN FD frame (0..=64 bytes)
-#[inline]
 fn build_fd_frame(id: u32, data: &[u8], flags: u8) -> Result<cglue::canfd_frame, CanError> {
     if data.len() > 64 {
         return Err(CanError::new("can-build-fd", "payload > 64 bytes"));
     }
+
     let mut f: cglue::canfd_frame = unsafe { mem::zeroed() };
     f.can_id = normalize_can_id(id);
-    f.len = u8::try_from(data.len()).unwrap_or(64);
-    f.flags = flags; // e.g. BRS/ESI as needed by your app/driver
-    for (i, b) in data.iter().enumerate() {
-        f.data[i] = *b;
+
+    // Safe cast: data.len() <= 64 < 256 by the check above.
+    f.len = data.len() as u8;
+    f.flags = flags;
+
+    let len = data.len();
+    if len > 0 {
+        f.data[..len].copy_from_slice(data);
     }
+
     Ok(f)
 }
 
