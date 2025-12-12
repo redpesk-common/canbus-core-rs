@@ -731,33 +731,51 @@ impl CanIFaceFrom<u32> for SockCanHandle {
 /// - `CanAnyFrame::RawFd` if the size matches a `CanFdFrameRaw`
 /// - `CanAnyFrame::Err` otherwise.
 fn classify_raw_frame(buffer: &[u8], count: isize) -> CanAnyFrame {
-    use core::mem;
-    use core::ptr;
+    use core::{mem, ptr};
 
-    let std_sz_usize = mem::size_of::<CanFrameRaw>();
-    let fd_sz_usize = mem::size_of::<CanFdFrameRaw>();
-
-    let std_sz = isize::try_from(std_sz_usize).unwrap_or(isize::MAX);
-    let fd_sz = isize::try_from(fd_sz_usize).unwrap_or(isize::MAX);
-
-    if count == std_sz && buffer.len() >= std_sz_usize {
-        // Copy bytes into a properly aligned CanFrameRaw
-        let mut tmp = mem::MaybeUninit::<CanFrameRaw>::uninit();
-        unsafe {
-            ptr::copy_nonoverlapping(buffer.as_ptr(), tmp.as_mut_ptr().cast::<u8>(), std_sz_usize);
-            CanAnyFrame::RawStd(tmp.assume_init())
-        }
-    } else if count == fd_sz && buffer.len() >= fd_sz_usize {
-        // Copy bytes into a properly aligned CanFdFrameRaw
-        let mut tmp = mem::MaybeUninit::<CanFdFrameRaw>::uninit();
-        unsafe {
-            ptr::copy_nonoverlapping(buffer.as_ptr(), tmp.as_mut_ptr().cast::<u8>(), fd_sz_usize);
-            CanAnyFrame::RawFd(tmp.assume_init())
-        }
-    } else {
-        // Either size mismatch, short read, or read error
-        CanAnyFrame::Err(CanError::new("can-invalid-frame", cglue::get_perror()))
+    // Cas 1 : erreur de read (count < 0) -> on renvoie clairement une erreur d’I/O
+    if count < 0 {
+        return CanAnyFrame::Err(CanError::new("can-read-fail", cglue::get_perror()));
     }
+
+    let count_usize = match usize::try_from(count) {
+        Ok(v) => v,
+        Err(_) => {
+            return CanAnyFrame::Err(CanError::new(
+                "can-invalid-count",
+                "byte count from read does not fit in usize",
+            ));
+        },
+    };
+
+    // On compare à la taille *réelle* des structures C,
+    // puis on wrappe dans CanFrameRaw / CanFdFrameRaw.
+    let std_sz = mem::size_of::<cglue::can_frame>();
+    let fd_sz = mem::size_of::<cglue::canfd_frame>();
+
+    if count_usize == std_sz && buffer.len() >= std_sz {
+        // SAFETY:
+        // - on sait que `count_usize == std_sz`
+        // - buffer.len() >= std_sz garantit qu’on a assez de données au début
+        // - copy_nonoverlapping copie exactement std_sz octets dans une zone
+        //   correctement alignée (MaybeUninit<cglue::can_frame>).
+        let mut tmp = mem::MaybeUninit::<cglue::can_frame>::uninit();
+        unsafe {
+            ptr::copy_nonoverlapping(buffer.as_ptr(), tmp.as_mut_ptr().cast::<u8>(), std_sz);
+            let raw_c = tmp.assume_init();
+            return CanAnyFrame::RawStd(CanFrameRaw(raw_c));
+        }
+    } else if count_usize == fd_sz && buffer.len() >= fd_sz {
+        let mut tmp = mem::MaybeUninit::<cglue::canfd_frame>::uninit();
+        unsafe {
+            ptr::copy_nonoverlapping(buffer.as_ptr(), tmp.as_mut_ptr().cast::<u8>(), fd_sz);
+            let raw_fd = tmp.assume_init();
+            return CanAnyFrame::RawFd(CanFdFrameRaw(raw_fd));
+        }
+    }
+
+    // Ici : ni taille std, ni taille FD -> frame invalide / tronquée.
+    CanAnyFrame::Err(CanError::new("can-invalid-frame", "unexpected CAN frame size"))
 }
 
 impl SockCanHandle {
