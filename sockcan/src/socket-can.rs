@@ -778,6 +778,32 @@ fn classify_raw_frame(buffer: &[u8], count: isize) -> CanAnyFrame {
     CanAnyFrame::Err(CanError::new("can-invalid-frame", "unexpected CAN frame size"))
 }
 
+fn setsockopt_value<T>(
+    sockfd: i32,
+    level: i32,
+    optname: i32,
+    value: &T,
+    err_tag: &str,
+) -> Result<(), CanError> {
+    let optlen = cglue::socklen_t::try_from(core::mem::size_of::<T>()).unwrap_or(u32::MAX);
+
+    let status = unsafe {
+        cglue::setsockopt(
+            sockfd,
+            level,
+            optname,
+            (value as *const T).cast::<std::ffi::c_void>(),
+            optlen,
+        )
+    };
+
+    if status < 0 {
+        Err(CanError::new(err_tag, cglue::get_perror()))
+    } else {
+        Ok(())
+    }
+}
+
 impl SockCanHandle {
     /// Opens a RAW CAN socket on the specified CAN interface.
     ///
@@ -966,46 +992,25 @@ impl SockCanHandle {
     /// - the socket handle is invalid or not a CAN RAW socket;
     /// - the kernel rejects the option value or size (ABI mismatch).
     pub fn set_timeout(&mut self, read_ms: i64, write_ms: i64) -> Result<&mut Self, CanError> {
+        let level = i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX);
+
         if read_ms > 0 {
             let timout =
                 cglue::timeval { tv_sec: read_ms / 1000, tv_usec: read_ms * 1000 % 1_000_000 };
-            unsafe {
-                let status = cglue::setsockopt(
-                    self.sockfd,
-                    i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX),
-                    i32::try_from(cglue::can_SOCK_x_SO_RCVTIMEO).unwrap_or(i32::MAX),
-                    core::ptr::addr_of!(timout).cast::<::std::os::raw::c_void>(),
-                    cglue::socklen_t::try_from(mem::size_of::<cglue::timeval>())
-                        .unwrap_or(u32::MAX),
-                );
-
-                if status < 0 {
-                    return Err(CanError::new("can-read-fail", cglue::get_perror()));
-                }
-            }
+            let optname = i32::try_from(cglue::can_SOCK_x_SO_RCVTIMEO).unwrap_or(i32::MAX);
+            setsockopt_value(self.sockfd, level, optname, &timout, "can-read-fail")?;
         }
 
         if write_ms > 0 {
             let timout =
                 cglue::timeval { tv_sec: write_ms / 1000, tv_usec: write_ms * 1000 % 1_000_000 };
-            unsafe {
-                let status = cglue::setsockopt(
-                    self.sockfd,
-                    i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX),
-                    i32::try_from(cglue::can_SOCK_x_SO_SNDTIMEO).unwrap_or(i32::MAX),
-                    core::ptr::addr_of!(timout).cast::<::std::os::raw::c_void>(),
-                    cglue::socklen_t::try_from(mem::size_of::<cglue::timeval>())
-                        .unwrap_or(u32::MAX),
-                );
-
-                if status < 0 {
-                    return Err(CanError::new("can-read-fail", cglue::get_perror()));
-                }
-            }
+            let optname = i32::try_from(cglue::can_SOCK_x_SO_SNDTIMEO).unwrap_or(i32::MAX);
+            setsockopt_value(self.sockfd, level, optname, &timout, "can-read-fail")?;
         }
 
         Ok(self)
     }
+
     /// Enables or disables CAN loopback on the RAW socket.
     ///
     /// When loopback is enabled, frames sent by this socket can be received back
@@ -1026,18 +1031,10 @@ impl SockCanHandle {
     /// - the option value/size does not match what the kernel expects.
     pub fn set_loopback(&mut self, loopback: bool) -> Result<&mut Self, CanError> {
         let flag = i32::from(loopback);
-        let status = unsafe {
-            cglue::setsockopt(
-                self.sockfd,
-                i32::try_from(cglue::can_RAW_x_SOL_CAN_RAW).unwrap_or(i32::MAX),
-                i32::try_from(cglue::can_RAW_x_RECV_OWN_MSGS).unwrap_or(i32::MAX),
-                core::ptr::addr_of!(flag).cast::<std::ffi::c_void>(),
-                cglue::socklen_t::try_from(mem::size_of::<i32>()).unwrap_or(u32::MAX),
-            )
-        };
-        if status < 0 {
-            return Err(CanError::new("can-loopback-fail", cglue::get_perror()));
-        }
+        let level = i32::try_from(cglue::can_RAW_x_SOL_CAN_RAW).unwrap_or(i32::MAX);
+        let optname = i32::try_from(cglue::can_RAW_x_RECV_OWN_MSGS).unwrap_or(i32::MAX);
+
+        setsockopt_value(self.sockfd, level, optname, &flag, "can-loopback-fail")?;
         Ok(self)
     }
     /// Enables kernel timestamping on the RAW CAN socket.
@@ -1058,63 +1055,36 @@ impl SockCanHandle {
     /// - the option value/size does not match what the kernel expects;
     /// - the socket handle is invalid or not a CAN RAW socket.
     pub fn set_timestamp(&mut self, timestamp: CanTimeStamp) -> Result<&mut Self, CanError> {
+        let level = i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX);
+        let err_tag = "can-setsock-stamp-fail";
+
         let status = match timestamp {
             CanTimeStamp::SOFTWARE => {
                 let flag = cglue::can_RAW_x_SOF_TIMESTAMPING_RX_SOFTWARE;
-                unsafe {
-                    cglue::setsockopt(
-                        self.sockfd,
-                        i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX),
-                        i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPING).unwrap_or(i32::MAX),
-                        (&raw const flag).cast::<std::ffi::c_void>(),
-                        cglue::socklen_t::try_from(mem::size_of::<i32>()).unwrap_or(u32::MAX),
-                    )
-                }
+                let optname = i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPING).unwrap_or(i32::MAX);
+                setsockopt_value(self.sockfd, level, optname, &flag, err_tag)
             },
             CanTimeStamp::HARDWARE => {
                 let flag = cglue::can_RAW_x_SOF_TIMESTAMPING_RX_HARDWARE;
-                unsafe {
-                    cglue::setsockopt(
-                        self.sockfd,
-                        i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX),
-                        i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPING).unwrap_or(i32::MAX),
-                        (&raw const flag).cast::<std::ffi::c_void>(),
-                        cglue::socklen_t::try_from(mem::size_of::<i32>()).unwrap_or(u32::MAX),
-                    )
-                }
+                let optname = i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPING).unwrap_or(i32::MAX);
+                setsockopt_value(self.sockfd, level, optname, &flag, err_tag)
             },
             CanTimeStamp::NANOSEC => {
-                let flag = 1_u32;
-                unsafe {
-                    cglue::setsockopt(
-                        self.sockfd,
-                        i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX),
-                        i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPNS).unwrap_or(i32::MAX),
-                        (&raw const flag).cast::<std::ffi::c_void>(),
-                        cglue::socklen_t::try_from(mem::size_of::<i32>()).unwrap_or(u32::MAX),
-                    )
-                }
+                let flag: u32 = 1;
+                let optname = i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPNS).unwrap_or(i32::MAX);
+                setsockopt_value(self.sockfd, level, optname, &flag, err_tag)
             },
             CanTimeStamp::CLASSIC => {
                 let flag: u32 = 1;
-                unsafe {
-                    cglue::setsockopt(
-                        self.sockfd,
-                        i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX),
-                        i32::try_from(cglue::can_RAW_x_SO_TIMESTAMP).unwrap_or(i32::MAX),
-                        (&raw const flag).cast::<std::ffi::c_void>(),
-                        cglue::socklen_t::try_from(core::mem::size_of::<u32>()).unwrap_or(u32::MAX),
-                    )
-                }
+                let optname = i32::try_from(cglue::can_RAW_x_SO_TIMESTAMP).unwrap_or(i32::MAX);
+                setsockopt_value(self.sockfd, level, optname, &flag, err_tag)
             },
-            CanTimeStamp::NONE => 0,
+            CanTimeStamp::NONE => Ok(()),
         };
 
-        if status < 0 {
-            return Err(CanError::new("can-setsock-stamp-fail", cglue::get_perror()));
-        }
-        Ok(self)
+        status.map(|()| self)
     }
+
     /// Enables kernel error monitoring on the RAW CAN socket using `mask`.
     ///
     /// Sets the CAN error-mask so that error frames matching `mask` are reported
@@ -1135,18 +1105,10 @@ impl SockCanHandle {
     /// - the size of the option value does not match what the kernel expects.
     pub fn set_monitoring(&mut self, mask: &CanErrorMask) -> Result<&mut Self, CanError> {
         let flag = mask.bits();
-        let status = unsafe {
-            cglue::setsockopt(
-                self.sockfd,
-                i32::try_from(cglue::can_RAW_x_SOL_CAN_RAW).unwrap_or(i32::MAX),
-                i32::try_from(mask.bits()).unwrap_or(i32::MAX),
-                (&raw const flag).cast::<std::ffi::c_void>(),
-                cglue::socklen_t::try_from(std::mem::size_of::<u32>()).unwrap_or(u32::MAX),
-            )
-        };
-        if status < 0 {
-            return Err(CanError::new("can-setsock-err-fail", cglue::get_perror()));
-        }
+        let level = i32::try_from(cglue::can_RAW_x_SOL_CAN_RAW).unwrap_or(i32::MAX);
+        let optname = i32::try_from(mask.bits()).unwrap_or(i32::MAX);
+
+        setsockopt_value(self.sockfd, level, optname, &flag, "can-setsock-err-fail")?;
         Ok(self)
     }
 
@@ -1185,8 +1147,10 @@ impl SockCanHandle {
             cglue::recvmsg(self.sockfd, (&raw const msg_hdr).cast::<cglue::msghdr>().cast_mut(), 0)
         };
 
-        if msg_hdr.msg_namelen >= 8 {
-            let _mutcanaddr = unsafe { &*msg_hdr.msg_name.cast::<cglue::sockaddr_can>() };
+        if msg_hdr.msg_namelen
+            >= cglue::socklen_t::try_from(core::mem::size_of::<cglue::sockaddr_can>())
+                .unwrap_or(u32::MAX)
+        {
             info.iface = canaddr.can_ifindex;
         }
 
