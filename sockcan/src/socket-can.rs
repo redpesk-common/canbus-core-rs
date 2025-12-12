@@ -480,7 +480,7 @@ impl CanAnyFrame {
             CanAnyFrame::RawFd(frame) => Ok(frame.get_data()),
             CanAnyFrame::RawStd(frame) => Ok(frame.get_data()),
             CanAnyFrame::Err(error) => Err(error.clone()),
-            CanAnyFrame::None(_canid) => Ok(&[0]),
+            CanAnyFrame::None(_canid) => Ok(&[]), // empty payload
         }
     }
 }
@@ -735,21 +735,31 @@ impl CanIFaceFrom<u32> for SockCanHandle {
 /// - `CanAnyFrame::RawFd` if the size matches a `CanFdFrameRaw`
 /// - `CanAnyFrame::Err` otherwise.
 fn classify_raw_frame(buffer: &[u8], count: isize) -> CanAnyFrame {
-    let std_sz = isize::try_from(core::mem::size_of::<CanFrameRaw>()).unwrap_or(isize::MAX);
-    let fd_sz = isize::try_from(core::mem::size_of::<CanFdFrameRaw>()).unwrap_or(isize::MAX);
+    use core::mem;
+    use core::ptr;
 
-    if count == std_sz && buffer.len() >= core::mem::size_of::<CanFrameRaw>() {
-        // SAFETY: `buffer` is at least the size of `CanFrameRaw`.
-        // We treat it as a pointer to a single `CanFrameRaw` and use the
-        // existing `From<*const CanFrameRaw>` implementation, which copies
-        // the underlying bytes.
-        let ptr = buffer.as_ptr().cast::<CanFrameRaw>();
-        CanAnyFrame::from(ptr)
-    } else if count == fd_sz && buffer.len() >= core::mem::size_of::<CanFdFrameRaw>() {
-        // SAFETY: same rationale as above, but for `CanFdFrameRaw`.
-        let ptr = buffer.as_ptr().cast::<CanFdFrameRaw>();
-        CanAnyFrame::from(ptr)
+    let std_sz_usize = mem::size_of::<CanFrameRaw>();
+    let fd_sz_usize = mem::size_of::<CanFdFrameRaw>();
+
+    let std_sz = isize::try_from(std_sz_usize).unwrap_or(isize::MAX);
+    let fd_sz = isize::try_from(fd_sz_usize).unwrap_or(isize::MAX);
+
+    if count == std_sz && buffer.len() >= std_sz_usize {
+        // Copy bytes into a properly aligned CanFrameRaw
+        let mut tmp = mem::MaybeUninit::<CanFrameRaw>::uninit();
+        unsafe {
+            ptr::copy_nonoverlapping(buffer.as_ptr(), tmp.as_mut_ptr().cast::<u8>(), std_sz_usize);
+            CanAnyFrame::RawStd(tmp.assume_init())
+        }
+    } else if count == fd_sz && buffer.len() >= fd_sz_usize {
+        // Copy bytes into a properly aligned CanFdFrameRaw
+        let mut tmp = mem::MaybeUninit::<CanFdFrameRaw>::uninit();
+        unsafe {
+            ptr::copy_nonoverlapping(buffer.as_ptr(), tmp.as_mut_ptr().cast::<u8>(), fd_sz_usize);
+            CanAnyFrame::RawFd(tmp.assume_init())
+        }
     } else {
+        // Either size mismatch, short read, or read error
         CanAnyFrame::Err(CanError::new("can-invalid-frame", cglue::get_perror()))
     }
 }
@@ -839,6 +849,7 @@ impl SockCanHandle {
     pub fn as_rawfd(&self) -> i32 {
         self.sockfd
     }
+
     /// Returns the network interface name (e.g., `"can0"`) for a given interface index.
     ///
     /// Internally this queries the kernel (e.g., via `ioctl(SIOCGIFNAME)` or an
@@ -859,8 +870,12 @@ impl SockCanHandle {
     /// - an ABI mismatch occurs (unexpected struct layout/size) causing the query to fail;
     /// - any other unexpected OS error is reported while fetching the interface name.
     pub fn get_ifname(&self, iface: i32) -> Result<String, CanError> {
-        let mut ifreq: cglue::ifreq = unsafe { mem::MaybeUninit::uninit().assume_init() };
-        ifreq.ifr_ifru.ifru_ivalue /* ifr_index */= iface;
+        // Zero-init is safe here: kernel will overwrite the fields it needs,
+        // and a zeroed name buffer is correctly NUL-terminated if the kernel
+        // writes a shorter string.
+        let mut ifreq: cglue::ifreq = unsafe { mem::zeroed() };
+        ifreq.ifr_ifru.ifru_ivalue /* ifr_index */ = iface;
+
         let rc =
             unsafe { cglue::ioctl(self.sockfd, u64::from(cglue::can_SOCK_x_SIOCGIFNAME), &ifreq) };
 
@@ -877,6 +892,7 @@ impl SockCanHandle {
             }
         }
     }
+
     /// Enables or disables non-blocking mode on the underlying CAN socket.
     ///
     /// When non-blocking mode is disabled (`blocking = true`), I/O operations
@@ -1169,34 +1185,31 @@ impl SockCanHandle {
         //let mut cmsg = unsafe { cglue::CMSG_FIRSTHDR(&raw const msg_hdr) };
         let mut safe_msg = cglue::CMSG_FIRSTHDR(&raw const msg_hdr);
 
+        // Convert constants to i32 once, outside the loop.
+        let sol_socket: i32 = i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX);
+        let so_timestamping: i32 =
+            i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPING).unwrap_or(i32::MAX);
+        let so_timestamp_new: i32 =
+            i32::try_from(cglue::can_RAW_x_SO_TIMESTAMP_NEW).unwrap_or(i32::MAX);
+        let so_timestampns: i32 =
+            i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPNS).unwrap_or(i32::MAX);
+        let so_timestamp: i32 = i32::try_from(cglue::can_RAW_x_SO_TIMESTAMP).unwrap_or(i32::MAX);
+
+        let sol_can_j1939: i32 =
+            i32::try_from(cglue::can_J1939_x_SOL_CAN_J1939).unwrap_or(i32::MAX);
+        let scm_dest_addr: i32 =
+            i32::try_from(cglue::can_J1939_x_SCM_DEST_ADDR).unwrap_or(i32::MAX);
+        let scm_dest_name: i32 =
+            i32::try_from(cglue::can_J1939_x_SCM_DEST_NAME).unwrap_or(i32::MAX);
+
         while !safe_msg.is_null() {
             let c_msg = unsafe { &*safe_msg };
-
-            // Constants converties en i32 une fois pour toutes (évite cast-sign-loss dans les comparaisons)
-            let sol_socket: i32 = i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX);
-            let so_timestamping: i32 =
-                i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPING).unwrap_or(i32::MAX);
-            let so_timestamp_new: i32 =
-                i32::try_from(cglue::can_RAW_x_SO_TIMESTAMP_NEW).unwrap_or(i32::MAX);
-            let so_timestampns: i32 =
-                i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPNS).unwrap_or(i32::MAX);
-            let so_timestamp: i32 =
-                i32::try_from(cglue::can_RAW_x_SO_TIMESTAMP).unwrap_or(i32::MAX);
-
-            let sol_can_j1939: i32 =
-                i32::try_from(cglue::can_J1939_x_SOL_CAN_J1939).unwrap_or(i32::MAX);
-            let scm_dest_addr: i32 =
-                i32::try_from(cglue::can_J1939_x_SCM_DEST_ADDR).unwrap_or(i32::MAX);
-            let scm_dest_name: i32 =
-                i32::try_from(cglue::can_J1939_x_SCM_DEST_NAME).unwrap_or(i32::MAX);
 
             if c_msg.cmsg_level == sol_socket {
                 let ctype = c_msg.cmsg_type;
 
-                // Trois bras identiques fusionnés avec ||
                 if ctype == so_timestamping || ctype == so_timestamp_new || ctype == so_timestampns
                 {
-                    // lire timespec sans exigence d’alignement strict
                     let ts = unsafe {
                         core::ptr::read_unaligned(cglue::CMSG_DATA(c_msg).cast::<cglue::timespec>())
                     };
@@ -1205,7 +1218,6 @@ impl SockCanHandle {
                     info.stamp = sec.saturating_mul(1_000_000).saturating_add(nsec);
                     break;
                 } else if ctype == so_timestamp {
-                    // lire timeval sans exigence d’alignement strict
                     let tv = unsafe {
                         core::ptr::read_unaligned(cglue::CMSG_DATA(c_msg).cast::<cglue::timeval>())
                     };
