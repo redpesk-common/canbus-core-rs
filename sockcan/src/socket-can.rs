@@ -129,6 +129,40 @@ pub enum CanTimeStamp {
     SOFTWARE,
 }
 
+#[inline]
+fn strip_can_id_flags(can_id: SockCanId) -> SockCanId {
+    let is_eff = (can_id & cglue::can_FLAGS_x_EFF_FLAG) != 0;
+    let id_no_flags = can_id
+        & !(cglue::can_FLAGS_x_EFF_FLAG
+            | cglue::can_FLAGS_x_RTR_FLAG
+            | cglue::can_FLAGS_x_ERR_FLAG);
+
+    if is_eff {
+        id_no_flags & cglue::can_MASK_x_EFF_MASK
+    } else {
+        id_no_flags & cglue::can_MASK_x_SFF_MASK
+    }
+}
+
+#[inline]
+fn read_exact_struct<T: Copy>(buf: &[u8]) -> Option<T> {
+    use core::{mem, ptr};
+
+    if buf.len() != mem::size_of::<T>() {
+        return None;
+    }
+
+    // SAFETY:
+    // - buf length matches T size.
+    // - destination is properly aligned for T (MaybeUninit<T>).
+    // - T: Copy prevents Drop-related UB for bytewise initialization.
+    let mut tmp = mem::MaybeUninit::<T>::uninit();
+    unsafe {
+        ptr::copy_nonoverlapping(buf.as_ptr(), tmp.as_mut_ptr().cast::<u8>(), buf.len());
+        Some(tmp.assume_init())
+    }
+}
+
 /// Classical CAN frame structure (aka CAN 2.0B)
 /// canid:   CAN ID of the frame and CAN_///_FLAG flags, see `canid_t` definition
 /// @len:      CAN frame payload length in byte (0 .. 8)
@@ -263,20 +297,7 @@ impl CanFrameRaw {
 
     #[must_use]
     pub fn get_id(&self) -> SockCanId {
-        let can_id = self.0.can_id as SockCanId;
-
-        // Remove protocol flags and return only the identifier bits.
-        let is_eff = (can_id & cglue::can_FLAGS_x_EFF_FLAG) != 0;
-        let id_no_flags = can_id
-            & !(cglue::can_FLAGS_x_EFF_FLAG
-                | cglue::can_FLAGS_x_RTR_FLAG
-                | cglue::can_FLAGS_x_ERR_FLAG);
-
-        if is_eff {
-            id_no_flags & cglue::can_MASK_x_EFF_MASK
-        } else {
-            id_no_flags & cglue::can_MASK_x_SFF_MASK
-        }
+        strip_can_id_flags(self.0.can_id as SockCanId)
     }
 
     #[must_use]
@@ -378,20 +399,7 @@ impl CanFdFrameRaw {
 
     #[must_use]
     pub fn get_id(&self) -> SockCanId {
-        let can_id = self.0.can_id as SockCanId;
-
-        // Remove protocol flags and return only the identifier bits.
-        let is_eff = (can_id & cglue::can_FLAGS_x_EFF_FLAG) != 0;
-        let id_no_flags = can_id
-            & !(cglue::can_FLAGS_x_EFF_FLAG
-                | cglue::can_FLAGS_x_RTR_FLAG
-                | cglue::can_FLAGS_x_ERR_FLAG);
-
-        if is_eff {
-            id_no_flags & cglue::can_MASK_x_EFF_MASK
-        } else {
-            id_no_flags & cglue::can_MASK_x_SFF_MASK
-        }
+        strip_can_id_flags(self.0.can_id as SockCanId)
     }
 
     #[must_use]
@@ -769,9 +777,6 @@ impl CanIFaceFrom<u32> for SockCanHandle {
 /// - `CanAnyFrame::Err` otherwise.
 #[inline]
 fn classify_raw_frame(buffer: &[u8], count: isize) -> CanAnyFrame {
-    use core::{mem, ptr};
-
-    // Read error (count < 0): propagate an I/O error.
     if count < 0 {
         return CanAnyFrame::Err(CanError::new("can-read-fail", cglue::get_perror()));
     }
@@ -794,35 +799,16 @@ fn classify_raw_frame(buffer: &[u8], count: isize) -> CanAnyFrame {
         ));
     }
 
-    // From here, the decode logic only needs the exact read payload.
     let buf = &buffer[..count_usize];
 
-    let std_sz = mem::size_of::<cglue::can_frame>();
-    let fd_sz = mem::size_of::<cglue::canfd_frame>();
-
-    if count_usize == std_sz {
-        // SAFETY:
-        // - `buf.len() == std_sz` by construction.
-        // - Destination is properly aligned for `cglue::can_frame`.
-        let mut tmp = mem::MaybeUninit::<cglue::can_frame>::uninit();
-        unsafe {
-            ptr::copy_nonoverlapping(buf.as_ptr(), tmp.as_mut_ptr().cast::<u8>(), std_sz);
-            return CanAnyFrame::RawStd(CanFrameRaw(tmp.assume_init()));
-        }
+    if let Some(raw) = read_exact_struct::<cglue::can_frame>(buf) {
+        return CanAnyFrame::RawStd(CanFrameRaw(raw));
     }
 
-    if count_usize == fd_sz {
-        // SAFETY:
-        // - `buf.len() == fd_sz` by construction.
-        // - Destination is properly aligned for `cglue::canfd_frame`.
-        let mut tmp = mem::MaybeUninit::<cglue::canfd_frame>::uninit();
-        unsafe {
-            ptr::copy_nonoverlapping(buf.as_ptr(), tmp.as_mut_ptr().cast::<u8>(), fd_sz);
-            return CanAnyFrame::RawFd(CanFdFrameRaw(tmp.assume_init()));
-        }
+    if let Some(raw) = read_exact_struct::<cglue::canfd_frame>(buf) {
+        return CanAnyFrame::RawFd(CanFdFrameRaw(raw));
     }
 
-    // Neither a standard CAN frame nor a CAN FD frame size: invalid or truncated input.
     CanAnyFrame::Err(CanError::new("can-invalid-frame", "unexpected CAN frame size"))
 }
 
