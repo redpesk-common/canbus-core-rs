@@ -2,7 +2,7 @@
  * Copyright (C) 2015-2023 IoT.bzh Company
  * Author: Fulup Ar Foll <fulup@iot.bzh>
  *
- * Redpesk interface code/config use MIT License and can be freely copy/modified even within proprietary code
+ * Redpesk interface code/config use MIT License and can be freely copied/modified even within proprietary code
  * License: $RP_BEGIN_LICENSE$ SPDX:MIT https://opensource.org/licenses/MIT $RP_END_LICENSE$
  *
  * References:
@@ -49,8 +49,8 @@ fn build_std_frame(id: u32, data: &[u8]) -> Result<cglue::can_frame, CanError> {
     let mut f: cglue::can_frame = unsafe { mem::zeroed() };
     f.can_id = normalize_can_id(id);
 
-    // data.len() <= 8 is guaranteed by the check above.
-    let len_u8 = u8::try_from(data.len()).unwrap_or(8);
+    // SAFETY: data.len() <= 8 is enforced above, so this cast cannot truncate.
+    let len_u8 = data.len() as u8;
     f.__bindgen_anon_1.len = len_u8;
 
     // Compact copy that is typically better optimized than a manual loop.
@@ -266,7 +266,20 @@ impl CanFrameRaw {
 
     #[must_use]
     pub fn get_id(&self) -> SockCanId {
-        (self.0.can_id as SockCanId) & !CAN_EFF_FLAG
+        let can_id = self.0.can_id as SockCanId;
+
+        // Remove protocol flags and return only the identifier bits.
+        let is_eff = (can_id & cglue::can_FLAGS_x_EFF_FLAG) != 0;
+        let id_no_flags = can_id
+            & !(cglue::can_FLAGS_x_EFF_FLAG
+                | cglue::can_FLAGS_x_RTR_FLAG
+                | cglue::can_FLAGS_x_ERR_FLAG);
+
+        if is_eff {
+            id_no_flags & cglue::can_MASK_x_EFF_MASK
+        } else {
+            id_no_flags & cglue::can_MASK_x_SFF_MASK
+        }
     }
 
     #[must_use]
@@ -420,7 +433,7 @@ impl CanFdFrameRaw {
 ///
 /// # Examples
 /// ```rust,ignore
-/// // Exemple auto-contenu (ignoré par rustdoc) :
+/// // Self-contained example (ignored by rustdoc):
 /// use sockcan::prelude::CanAnyFrame;
 /// let msg = CanAnyFrame::None(0);
 /// match &msg {
@@ -445,9 +458,9 @@ impl CanFdFrameRaw {
 /// }
 /// ```
 pub enum CanAnyFrame {
-    /// Classical CAN frame (CAN 2.0B).
-    RawFd(CanFdFrameRaw),
     /// CAN FD frame (up to 64 bytes).
+    RawFd(CanFdFrameRaw),
+    /// Classical CAN frame (CAN 2.0B, up to 8 bytes).
     RawStd(CanFrameRaw),
     /// I/O or decode error while fetching a frame.
     Err(CanError),
@@ -747,7 +760,7 @@ impl CanIFaceFrom<u32> for SockCanHandle {
 fn classify_raw_frame(buffer: &[u8], count: isize) -> CanAnyFrame {
     use core::{mem, ptr};
 
-    // Cas 1 : erreur de read (count < 0) -> on renvoie clairement une erreur d’I/O
+    // Read error (count < 0): propagate an I/O error.
     if count < 0 {
         return CanAnyFrame::Err(CanError::new("can-read-fail", cglue::get_perror()));
     }
@@ -762,17 +775,16 @@ fn classify_raw_frame(buffer: &[u8], count: isize) -> CanAnyFrame {
         },
     };
 
-    // On compare à la taille *réelle* des structures C,
-    // puis on wrappe dans CanFrameRaw / CanFdFrameRaw.
+    // Compare against the exact C struct sizes, then wrap into CanFrameRaw / CanFdFrameRaw.
     let std_sz = mem::size_of::<cglue::can_frame>();
     let fd_sz = mem::size_of::<cglue::canfd_frame>();
 
     if count_usize == std_sz && buffer.len() >= std_sz {
         // SAFETY:
-        // - on sait que `count_usize == std_sz`
-        // - buffer.len() >= std_sz garantit qu’on a assez de données au début
-        // - copy_nonoverlapping copie exactement std_sz octets dans une zone
-        //   correctement alignée (MaybeUninit<cglue::can_frame>).
+        // - We know `count_usize == std_sz`.
+        // - `buffer.len() >= std_sz` guarantees enough bytes at the start of the slice.
+        // - `copy_nonoverlapping` copies exactly `std_sz` bytes into a properly aligned
+        //   destination (MaybeUninit<cglue::can_frame>).
         let mut tmp = mem::MaybeUninit::<cglue::can_frame>::uninit();
         unsafe {
             ptr::copy_nonoverlapping(buffer.as_ptr(), tmp.as_mut_ptr().cast::<u8>(), std_sz);
@@ -788,7 +800,7 @@ fn classify_raw_frame(buffer: &[u8], count: isize) -> CanAnyFrame {
         }
     }
 
-    // Ici : ni taille std, ni taille FD -> frame invalide / tronquée.
+    // Neither a standard CAN frame nor a CAN FD frame size: invalid or truncated input.
     CanAnyFrame::Err(CanError::new("can-invalid-frame", "unexpected CAN frame size"))
 }
 
@@ -799,7 +811,8 @@ fn setsockopt_value<T>(
     value: &T,
     err_tag: &str,
 ) -> Result<(), CanError> {
-    let optlen = cglue::socklen_t::try_from(core::mem::size_of::<T>()).unwrap_or(u32::MAX);
+    let optlen = cglue::socklen_t::try_from(core::mem::size_of::<T>())
+        .map_err(|_| CanError::new(err_tag, "setsockopt value size does not fit in socklen_t"))?;
 
     let status = unsafe {
         cglue::setsockopt(
@@ -1124,7 +1137,7 @@ impl SockCanHandle {
         //   #define CAN_RAW_FILTER     1
         //   #define CAN_RAW_ERR_FILTER 2
         // Your bindings expose CAN_RAW_FILTER, but not CAN_RAW_ERR_FILTER,
-        // so we fallback to the well-defined numeric constant here.
+        // so we fall back to the well-defined numeric constant here.
         const CAN_RAW_ERR_FILTER: i32 = 2;
 
         let err_mask = mask.bits();
@@ -1206,7 +1219,7 @@ impl SockCanHandle {
         let mut stamp: u64 = 0;
         let mut proto = CanProtoInfo::None;
 
-        // ref: https://github.com/torvalds/linux/blob/master/tools/testing/selftests/net/timestamping.c
+        // References: https://github.com/torvalds/linux/blob/master/tools/testing/selftests/net/timestamping.c
         let mut safe_msg = cglue::CMSG_FIRSTHDR(&raw const msg_hdr);
 
         // Convert constants once (outside the loop) for clarity and to avoid duplication.
