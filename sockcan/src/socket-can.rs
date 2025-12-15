@@ -804,6 +804,13 @@ fn classify_raw_frame(buffer: &[u8], count: isize) -> CanAnyFrame {
     CanAnyFrame::Err(CanError::new("can-invalid-frame", "unexpected CAN frame size"))
 }
 
+/// Decode a raw read() buffer into a CAN frame variant (Classic/FD) or an error.
+///
+/// This performs no I/O; it only interprets `buffer[..count]`.
+pub fn decode_raw_frame(buffer: &[u8], count: isize) -> CanAnyFrame {
+    classify_raw_frame(buffer, count)
+}
+
 fn setsockopt_value<T>(
     sockfd: i32,
     level: i32,

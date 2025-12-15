@@ -2,8 +2,8 @@ use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use sockcan::prelude::{
-    generate_frame, CanFrameRaw, CanJ1939Header, CanJ1939Info, CanProtoInfo, CanRecvInfo,
-    SockCanCtrl, SockCanOpCode, SockJ1939Fast, SockJ1939Filters,
+    decode_raw_frame, generate_frame, CanAnyFrame, CanFrameRaw, CanJ1939Header, CanJ1939Info,
+    CanProtoInfo, CanRecvInfo, SockCanCtrl, SockCanOpCode, SockJ1939Fast, SockJ1939Filters,
 };
 
 fn build_n2k_fastpkt_frames(payload: &[u8], serial: u8) -> Vec<[u8; 8]> {
@@ -212,9 +212,56 @@ fn bench_generate_frame_error_paths(c: &mut Criterion) {
     });
 }
 
+fn build_std_bytes() -> Vec<u8> {
+    let f = generate_frame(0x123, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    let CanAnyFrame::RawStd(raw) = f else { unreachable!() };
+
+    let sz = core::mem::size_of_val(&raw.0);
+    let mut buf = vec![0u8; sz];
+    unsafe {
+        core::ptr::copy_nonoverlapping(&raw.0 as *const _ as *const u8, buf.as_mut_ptr(), sz);
+    }
+    buf
+}
+
+fn build_fd_bytes() -> Vec<u8> {
+    let data = [0xAAu8; 12];
+    let f = generate_frame(0x123, &data).unwrap();
+    let CanAnyFrame::RawFd(raw) = f else { unreachable!() };
+
+    let sz = core::mem::size_of_val(&raw.0);
+    let mut buf = vec![0u8; sz];
+    unsafe {
+        core::ptr::copy_nonoverlapping(&raw.0 as *const _ as *const u8, buf.as_mut_ptr(), sz);
+    }
+    buf
+}
+
+fn benchmark_frame_decode(c: &mut Criterion) {
+    let std_buf = build_std_bytes();
+    let fd_buf = build_fd_bytes();
+
+    c.bench_function("decode_raw_frame (classic)", |b| {
+        let count = std_buf.len() as isize;
+        b.iter(|| {
+            let f = decode_raw_frame(black_box(&std_buf), black_box(count));
+            black_box(f);
+        })
+    });
+
+    c.bench_function("decode_raw_frame (fd)", |b| {
+        let count = fd_buf.len() as isize;
+        b.iter(|| {
+            let f = decode_raw_frame(black_box(&fd_buf), black_box(count));
+            black_box(f);
+        })
+    });
+}
+
 criterion_group!(
     benches,
     bench_can_frame_raw_new,
+    benchmark_frame_decode,
     bench_generate_frame_classic_vs_fd,
     bench_generate_frame_error_paths,
     bench_j1939_fastpkt_reassembly_223_bytes,
