@@ -53,9 +53,7 @@ fn build_std_frame(id: u32, data: &[u8]) -> Result<cglue::can_frame, CanError> {
     let len_u8 = data.len() as u8;
     f.__bindgen_anon_1.len = len_u8;
 
-    // Compact copy that is typically better optimized than a manual loop.
     f.data[..data.len()].copy_from_slice(data);
-
     Ok(f)
 }
 
@@ -69,13 +67,12 @@ fn build_fd_frame(id: u32, data: &[u8], flags: u8) -> Result<cglue::canfd_frame,
     let mut f: cglue::canfd_frame = unsafe { mem::zeroed() };
     f.can_id = normalize_can_id(id);
 
-    let len_u8 = u8::try_from(data.len()).unwrap_or(64);
+    // SAFETY: data.len() <= 64 is enforced above, so this cast cannot truncate.
+    let len_u8 = data.len() as u8;
     f.len = len_u8;
     f.flags = flags;
 
-    // data.len() <= 64 is guaranteed by the check above.
     f.data[..data.len()].copy_from_slice(data);
-
     Ok(f)
 }
 
@@ -381,7 +378,20 @@ impl CanFdFrameRaw {
 
     #[must_use]
     pub fn get_id(&self) -> SockCanId {
-        self.0.can_id as SockCanId
+        let can_id = self.0.can_id as SockCanId;
+
+        // Remove protocol flags and return only the identifier bits.
+        let is_eff = (can_id & cglue::can_FLAGS_x_EFF_FLAG) != 0;
+        let id_no_flags = can_id
+            & !(cglue::can_FLAGS_x_EFF_FLAG
+                | cglue::can_FLAGS_x_RTR_FLAG
+                | cglue::can_FLAGS_x_ERR_FLAG);
+
+        if is_eff {
+            id_no_flags & cglue::can_MASK_x_EFF_MASK
+        } else {
+            id_no_flags & cglue::can_MASK_x_SFF_MASK
+        }
     }
 
     #[must_use]
@@ -757,6 +767,7 @@ impl CanIFaceFrom<u32> for SockCanHandle {
 /// - `CanAnyFrame::RawStd` if the size matches a `CanFrameRaw`
 /// - `CanAnyFrame::RawFd` if the size matches a `CanFdFrameRaw`
 /// - `CanAnyFrame::Err` otherwise.
+#[inline]
 fn classify_raw_frame(buffer: &[u8], count: isize) -> CanAnyFrame {
     use core::{mem, ptr};
 
@@ -775,28 +786,39 @@ fn classify_raw_frame(buffer: &[u8], count: isize) -> CanAnyFrame {
         },
     };
 
-    // Compare against the exact C struct sizes, then wrap into CanFrameRaw / CanFdFrameRaw.
+    // Fast reject if the caller-provided count exceeds the available slice length.
+    if count_usize > buffer.len() {
+        return CanAnyFrame::Err(CanError::new(
+            "can-short-buffer",
+            "read count exceeds provided buffer length",
+        ));
+    }
+
+    // From here, the decode logic only needs the exact read payload.
+    let buf = &buffer[..count_usize];
+
     let std_sz = mem::size_of::<cglue::can_frame>();
     let fd_sz = mem::size_of::<cglue::canfd_frame>();
 
-    if count_usize == std_sz && buffer.len() >= std_sz {
+    if count_usize == std_sz {
         // SAFETY:
-        // - We know `count_usize == std_sz`.
-        // - `buffer.len() >= std_sz` guarantees enough bytes at the start of the slice.
-        // - `copy_nonoverlapping` copies exactly `std_sz` bytes into a properly aligned
-        //   destination (MaybeUninit<cglue::can_frame>).
+        // - `buf.len() == std_sz` by construction.
+        // - Destination is properly aligned for `cglue::can_frame`.
         let mut tmp = mem::MaybeUninit::<cglue::can_frame>::uninit();
         unsafe {
-            ptr::copy_nonoverlapping(buffer.as_ptr(), tmp.as_mut_ptr().cast::<u8>(), std_sz);
-            let raw_c = tmp.assume_init();
-            return CanAnyFrame::RawStd(CanFrameRaw(raw_c));
+            ptr::copy_nonoverlapping(buf.as_ptr(), tmp.as_mut_ptr().cast::<u8>(), std_sz);
+            return CanAnyFrame::RawStd(CanFrameRaw(tmp.assume_init()));
         }
-    } else if count_usize == fd_sz && buffer.len() >= fd_sz {
+    }
+
+    if count_usize == fd_sz {
+        // SAFETY:
+        // - `buf.len() == fd_sz` by construction.
+        // - Destination is properly aligned for `cglue::canfd_frame`.
         let mut tmp = mem::MaybeUninit::<cglue::canfd_frame>::uninit();
         unsafe {
-            ptr::copy_nonoverlapping(buffer.as_ptr(), tmp.as_mut_ptr().cast::<u8>(), fd_sz);
-            let raw_fd = tmp.assume_init();
-            return CanAnyFrame::RawFd(CanFdFrameRaw(raw_fd));
+            ptr::copy_nonoverlapping(buf.as_ptr(), tmp.as_mut_ptr().cast::<u8>(), fd_sz);
+            return CanAnyFrame::RawFd(CanFdFrameRaw(tmp.assume_init()));
         }
     }
 
@@ -1628,11 +1650,13 @@ mod tests {
     fn classify_raw_frame_on_fd_buffer_returns_rawfd() {
         // Build a CAN FD frame using the public constructor.
         let id: u32 = 0x18DAF110;
+        let canid = normalize_can_id(id);
+
         let mut data = [0u8; 64];
         let payload: [u8; 12] = [0xAA; 12];
         data[..payload.len()].copy_from_slice(&payload);
 
-        let raw_fd = CanFdFrameRaw::new(id, payload.len() as u8, 0, 0, 0, data);
+        let raw_fd = CanFdFrameRaw::new(canid, payload.len() as u8, 0, 0, 0, data);
 
         let sz = core::mem::size_of::<CanFdFrameRaw>();
         let mut buffer = vec![0u8; sz];
@@ -1659,7 +1683,7 @@ mod tests {
                 assert_eq!(
                     decoded.get_id(),
                     id,
-                    "decoded FD identifier must match the original raw identifier"
+                    "decoded FD identifier must match the original identifier bits"
                 );
                 assert_eq!(
                     &decoded.get_data()[..payload.len()],
