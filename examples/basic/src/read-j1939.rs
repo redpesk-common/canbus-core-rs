@@ -24,7 +24,7 @@ fn main() -> Result<(), String> {
     const VCAN: &str = "vcan0";
 
     // open j1939 in promiscuous mode
-    let mut sock =
+    let sock =
         match SockCanHandle::open_j1939(VCAN, SockJ1939Addr::Promiscuous, CanTimeStamp::CLASSIC) {
             Err(error) => return Err(format!("fail opening candev {error}")),
             Ok(value) => value,
@@ -38,11 +38,6 @@ fn main() -> Result<(), String> {
     {
         Err(error) => panic!("j1939-filter fail Error:{error}"),
         Ok(()) => log::info!("sockj1939 filter PGN=129285 ready"),
-    }
-
-    // register NMEA user land fast packet protocol on top of J1939
-    if filters.get_fastlen() > 0 {
-        sock.set_callback(Box::new(filters));
     }
 
     // choose blocking/non blocking mode [default blocking]

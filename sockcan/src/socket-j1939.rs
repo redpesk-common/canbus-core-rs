@@ -22,8 +22,6 @@ use crate::prelude::*;
 use std::cell::{RefCell, RefMut};
 use std::mem::{self};
 
-const MAX_N2K_FAST_SZ: u16 = 223; // Max N2K data with 32 packets
-const MAX_N2K_PACK_SZ: isize = 8; // Individual packet are 8 bytes
 const MAX_J1939_PKG_SZ: u32 = cglue::can_J1939_x_MAX_TP_PACKET_SIZE;
 
 pub struct SockJ1939Ecu {
@@ -370,8 +368,6 @@ impl SockJ1939Fast {
     pub fn new(pgn: u32, dbc_len: u16, mut capacity: u16) -> Self {
         if capacity == 0 {
             capacity = dbc_len;
-        } else if u32::from(capacity) > MAX_J1939_PKG_SZ {
-            capacity = MAX_N2K_FAST_SZ;
         }
 
         SockJ1939Fast {
@@ -509,21 +505,12 @@ pub struct SockJ1939Filters {
     fastpkg: Vec<RefCell<SockJ1939Fast>>,
 }
 
-// NMEA2000 does not use J1939 TP mechanism but in place have a custom FastPacket protocol
-// Reference: https://canboat.github.io/canboat/canboat.html#pgn-126976
-// this protocol uses standard 8 byte frames, with following data usage
-// 1st packet: DATA[8]= LEN[2]+DATA[6] 2nd,... DATA[8]=IDX[1],DATA[7]  (max 32 packets)
 // note: packet should be read in sequence or read fail
 impl SockCanCtrl for SockJ1939Filters {
     fn check_frame(&self, data: &[u8], recv: &CanRecvInfo) -> SockCanOpCode {
         let CanProtoInfo::J1939(info) = recv.proto else {
             return SockCanOpCode::RxInvalid;
         };
-
-        // fast packet should be 8 bytes long
-        if recv.count > MAX_N2K_PACK_SZ {
-            return SockCanOpCode::RxInvalid;
-        }
 
         match self.search_pgn(info.pgn) {
             // if fast packet process partial data, else return msg data as it
