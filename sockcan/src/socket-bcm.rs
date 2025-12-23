@@ -25,7 +25,7 @@
  * - (Tx side) schedule/periodically send frames (not covered here yet)
  *
  * The code exposes:
- * - `SockCanBmc` trait, implemented by `SockCanHandle`, to open a BCM socket
+ * - `SockCanBcm` trait, implemented by `SockCanHandle`, to open a BCM socket
  *   and to read decoded BCM messages (`get_bcm_frame()`).
  * - `SockBcmCmd` builder to configure RX filters (RxSetup / RxDelete), timers,
  *   multiplex filters, and to query BCM state (RxRead).
@@ -300,7 +300,7 @@ struct CanBcmHeader(cglue::bcm_msg_head);
 
 /// A decoded message coming from a SocketCAN Broadcast Manager (BCM) socket.
 ///
-/// This struct is returned by [`SockCanBmc::get_bcm_frame`] and bundles:
+/// This struct is returned by [`SockCanBcm::get_bcm_frame`] and bundles:
 /// - the **BCM opcode** that describes why the kernel notified us (e.g. `RxChanged`,
 ///   `RxStatus`, `RxTimeout`, …),
 /// - the **reception metadata** (timestamp and interface index) in [`CanRecvInfo`],
@@ -434,7 +434,7 @@ impl SockBcmMsg {
 /// - reading one decoded BCM message from that socket (header + optional CAN/CAN-FD frame).
 ///
 /// Implemented by [`SockCanHandle`].
-pub trait SockCanBmc {
+pub trait SockCanBcm {
     /// Opens a CAN BCM (Broadcast Manager) socket on the given interface with the
     /// requested timestamping mode.
     ///
@@ -497,7 +497,7 @@ pub trait SockCanBmc {
     fn get_bcm_frame(&self) -> SockBcmMsg;
 }
 
-impl SockCanBmc for SockCanHandle {
+impl SockCanBcm for SockCanHandle {
     /// Opens a Linux SocketCAN **Broadcast Manager** (BCM) socket and binds it to a CAN interface.
     ///
     /// This constructor wraps the sequence:
@@ -1139,7 +1139,7 @@ mod tests {
         match SockCanHandle::open_bcm(dev, CanTimeStamp::CLASSIC) {
             Ok(s) => Ok(s),
             Err(e) => {
-                eprintln!("[socket-bmc] skipping test (cannot open {}): {}", dev, e);
+                eprintln!("[socket-bcm] skipping test (cannot open {}): {}", dev, e);
                 Err(())
             },
         }

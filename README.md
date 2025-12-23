@@ -40,7 +40,7 @@ All examples live under `examples/` and are regular Rust binaries that depend on
   - `can-read-tui`: TUI viewer using `ratatui`.
   - `write-can`: send frames based on a text log file.
   - `load-can-dump`: import / normalize CAN dumps.
-  - `can-bmc`: Broadcast Manager (BCM) demo.
+  - `can-bcm`: Broadcast Manager (BCM) demo.
   - `can-j1939`: J1939 demo.
 - `can-bms`:
   - `can-bms`: CLI BMS viewer (DBC-based).
@@ -63,7 +63,7 @@ This repository is a Cargo workspace:
   - `src/`:
     - `sockcan-lib.rs` – library root, re-exports, `prelude` module.
     - `socket-can.rs` – raw CAN / CAN FD support.
-    - `socket-bmc.rs` – Broadcast Manager support.
+    - `socket-bcm.rs` – Broadcast Manager support.
     - `socket-j1939.rs` – J1939 support.
     - `dbcpool-mod.rs` – DBC pool and typed values.
     - `utils-mod.rs` – shared types (errors, timestamps, helpers).
@@ -224,12 +224,12 @@ cargo run -p can-basic --bin load-can-dump -- \
 
 The program reads the input log, parses CAN frames, and writes a processed representation to the output file. See src/load-can-dump.rs for the exact output format.
 
-### Broadcast Manager demo (can-bmc)
+### Broadcast Manager demo (can-bcm)
 
-can-bmc exercises the Broadcast Manager API
+can-bcm exercises the Broadcast Manager API
 
 ```bash
-RUST_LOG=info cargo run -p can-basic --bin can-bmc -- vcan0
+RUST_LOG=info cargo run -p can-basic --bin can-bcm -- vcan0
 ```
 
 It demonstrates how to:
