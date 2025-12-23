@@ -635,7 +635,7 @@ impl SockCanBmc for SockCanHandle {
 
         // Read raw bytes from the socket into `buffer`.
         let info = self.get_raw_frame(buffer);
-        let one_msg = unsafe { &*(&buffer as *const _ as *const CanBcmOneMsg) };
+        let one_msg = unsafe { &*(buffer as *const _ as *const CanBcmOneMsg) };
 
         // If we didn't even get a full header, we can't safely decode anything.
         if info.count < sz_hdr {
