@@ -88,14 +88,10 @@ fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let dump_path = args.next().ok_or("missing dump path (e.g., dump.log)")?;
 
-    let iface = args.next().ok_or("missing can iface (e.g., vcan0)")?;
-
     let _no_timing = args.any(|a| a == "--no-timing");
 
     let records = load_dump(&dump_path)?;
     println!("loaded {} frames from {}", records.len(), dump_path);
-
-    log::info!("replay done on {}", iface);
 
     let mut file = OpenOptions::new()
         .create(true)
