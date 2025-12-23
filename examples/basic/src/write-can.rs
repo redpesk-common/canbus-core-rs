@@ -72,11 +72,6 @@ fn load_dump<P: AsRef<Path>>(path: P) -> Result<Vec<ParsedCan2>, String> {
     Ok(out)
 }
 
-fn to_fixed_8_exact(v: Vec<u8>) -> Result<[u8; 8], String> {
-    v.try_into()
-        .map_err(|vv: Vec<u8>| format!("expected 8 bytes, got {}", vv.len()))
-}
-
 fn main() -> Result<(), String> {
     // Initialize logging backend for the `log` facade (idempotent).
     let env = Env::default().default_filter_or("info");
@@ -110,8 +105,8 @@ fn main() -> Result<(), String> {
     };
 
     for rec in records.iter() {
-        let data8 = to_fixed_8_exact(rec.data.clone())?;
-        let f_std = generate_frame(rec.id, &data8).map_err(|e| e.to_string())?;
+        dbg!(&rec);
+        let f_std = generate_frame(rec.id, rec.data.as_slice()).map_err(|e| e.to_string())?;
         sockfd.write_frame(&f_std).map_err(|e| e.to_string())?;
     }
     Ok(())
