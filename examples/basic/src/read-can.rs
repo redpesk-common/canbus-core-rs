@@ -9,25 +9,50 @@
 extern crate sockcan;
 use env_logger::Env;
 use sockcan::prelude::*;
+use std::env;
 
 fn main() -> Result<(), String> {
+    // First argument = CAN interface name
+    let args: Vec<String> = env::args().collect();
+
+    let mut with_filters = false;
+    let mut can_if: Option<&str> = None;
+    for arg in args[1..].iter() {
+        if arg == "--help" {
+            println!("Arguments: [--with-filters] [can_interface]");
+            println!("  --with-filters: add some example filters");
+            return Ok(());
+        }
+
+        if arg == "--with-filters" {
+            with_filters = true;
+        } else {
+            can_if = Some(arg);
+        }
+    }
+
+    let can_if = can_if.unwrap_or(&"vcan0");
+
+    println!("Using CAN interface {}", can_if);
+
     // Initialize logging backend for the `log` facade (idempotent).
     let env = Env::default().default_filter_or("info");
     let _ = env_logger::Builder::from_env(env).format_timestamp_millis().try_init();
 
-    const VCAN: &str = "vcan0";
-
-    let sockfd = match SockCanHandle::open_raw(VCAN, CanTimeStamp::CLASSIC) {
+    let sockfd = match SockCanHandle::open_raw(can_if, CanTimeStamp::CLASSIC) {
         Err(error) => return Err(format!("fail opening candev {error}")),
         Ok(value) => value,
     };
 
-    if let Err(error) = SockCanFilter::new(0)
-        .add_whitelist(0x257, &FilterMask::SFF_MASK)
-        .add_whitelist(0x118, &(FilterMask::ERR_FLAG | FilterMask::SFF_MASK))
-        .apply(&sockfd)
-    {
-        return Err(format!("raw-filter fail filter Error:{error}"));
+    if with_filters {
+        println!("Enabling filters");
+        if let Err(error) = SockCanFilter::new(0)
+            .add_whitelist(0x257, &FilterMask::SFF_MASK)
+            .add_whitelist(0x118, &(FilterMask::ERR_FLAG | FilterMask::SFF_MASK))
+            .apply(&sockfd)
+        {
+            return Err(format!("raw-filter fail filter Error:{error}"));
+        }
     }
 
     log::info!("Waiting for Raw CAN package");
@@ -38,7 +63,7 @@ fn main() -> Result<(), String> {
         match frame.get_raw() {
             CanAnyFrame::RawFd(frame) => log::info!(
                 "Received FdFrame {} {:X}  [{}] {}",
-                VCAN,
+                can_if,
                 frame.get_id(),
                 frame.get_len(),
                 frame_data
@@ -50,7 +75,7 @@ fn main() -> Result<(), String> {
             ),
             CanAnyFrame::RawStd(frame) => log::info!(
                 "Received StdFrame {} {:X}  [{}] {}",
-                VCAN,
+                can_if,
                 frame.get_id(),
                 frame.get_len(),
                 frame_data
