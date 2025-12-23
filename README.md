@@ -348,21 +348,16 @@ use sockcan::prelude::*;
 
 For more concrete examples, look at the code in examples/basic/, examples/bms/ and examples/model3/.
 
-development and quality checks
+### development and quality checks
 
 The repo is configured for a “CI-first” workflow with:
+- rustfmt for formatting,
+- clippy for linting,
+- cargo-deny for license / dependency policy,
+- cargo-audit for known vulnerabilities,
+- a full cargo test run (including doctests).
 
-rustfmt for formatting,
-
-clippy for linting,
-
-cargo-deny for license / dependency policy,
-
-cargo-audit for known vulnerabilities,
-
-a full cargo test run (including doctests).
-
-pre-commit
+### pre-commit hooks
 
 To get the same checks locally as CI:
 
