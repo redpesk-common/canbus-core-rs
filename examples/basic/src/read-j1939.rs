@@ -15,20 +15,30 @@
 extern crate sockcan;
 use env_logger::Env;
 use sockcan::prelude::*;
+use std::env;
 
 fn main() -> Result<(), String> {
     // Initialize logging backend for the `log` facade (idempotent).
     let env = Env::default().default_filter_or("info");
     let _ = env_logger::Builder::from_env(env).format_timestamp_millis().try_init();
 
-    const VCAN: &str = "vcan0";
+    let can_if = {
+        if env::args().len() > 1 {
+            &env::args().nth(1).unwrap()
+        } else {
+            "vcan0"
+        }
+    };
 
     // open j1939 in promiscuous mode
-    let sock =
-        match SockCanHandle::open_j1939(VCAN, SockJ1939Addr::Promiscuous, CanTimeStamp::CLASSIC) {
-            Err(error) => return Err(format!("fail opening candev {error}")),
-            Ok(value) => value,
-        };
+    let sock = match SockCanHandle::open_j1939(
+        can_if,
+        SockJ1939Addr::Promiscuous,
+        CanTimeStamp::CLASSIC,
+    ) {
+        Err(error) => return Err(format!("fail opening candev {error}")),
+        Ok(value) => value,
+    };
 
     // when using basic/etc/start-pgn129285.sh
     let mut filters = SockJ1939Filters::new();
