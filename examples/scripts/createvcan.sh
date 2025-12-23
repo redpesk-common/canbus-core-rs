@@ -24,7 +24,7 @@
 #
 
 #Default dev, can be overridden by commandline
-DEV=elmcan
+DEV=vcan0
 
 if [ -n "$1" ]
 then
