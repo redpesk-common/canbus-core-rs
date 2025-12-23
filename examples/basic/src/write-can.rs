@@ -11,18 +11,12 @@ use env_logger::Env;
 //use sockcan::prelude::*;
 
 use regex::Regex;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
-use std::path::Path;
-//use std::thread::sleep;
-//use std::time::{Duration, Instant};
-//use sockcan::prelude::CanFrameRaw;
 use sockcan::prelude::generate_frame;
 use sockcan::prelude::CanTimeStamp;
 use sockcan::prelude::SockCanHandle;
-use std::convert::TryInto;
-
-//use sockcan::{CanTimeStamp, SockCanHandle, SockCanMsg};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
 
 #[derive(Debug, Clone)]
 struct ParsedCan2 {
@@ -34,9 +28,9 @@ fn parse_line(line: &str, re: &Regex) -> Option<ParsedCan2> {
     // captures: 1=ts  2=iface  3=id_hex  4=data_hex
     let caps = re.captures(line)?;
 
-    // id en hex sans 0x, peut être 11-bit ou 29-bit; on retire un éventuel bit extended si présent dans ta source
+    // id in hex without 0x, may be 11-bit or 29-bit
     let id = u32::from_str_radix(caps.get(3)?.as_str(), 16).ok()?;
-    // si besoin: id &= 0x1FFF_FFFF; // pour forcer 29 bits utiles
+    // if needed: id &= 0x1FFF_FFFF; // to enforce 29 bits
 
     let data_hex = caps.get(4)?.as_str();
     if data_hex.len() % 2 != 0 {
@@ -56,7 +50,7 @@ fn load_dump<P: AsRef<Path>>(path: P) -> Result<Vec<ParsedCan2>, String> {
     let file = File::open(path.as_ref()).map_err(|e| format!("open dump failed: {e}"))?;
     let reader = BufReader::new(file);
 
-    // Exemple de lignes visées :
+    // Example of line:
     // (1597243671.759299) elmcan 118#5906221800000000
     let re = Regex::new(
         r"^\((?P<ts>\d+\.\d+)\)\s+(?P<iface>\S+)\s+(?P<id>[0-9A-Fa-f]+)#(?P<data>[0-9A-Fa-f]+)\s*$",
@@ -89,9 +83,15 @@ fn main() -> Result<(), String> {
     let _ = env_logger::Builder::from_env(env).format_timestamp_millis().try_init();
 
     let mut args = std::env::args().skip(1);
-    let dump_path = args.next().ok_or("missing dump path (e.g., dump.log)")?;
 
-    const VCAN: &str = "vcan0";
+    let dump_path = args.next().ok_or("missing dump path (e.g., dump.log)")?;
+    if dump_path == "--help" {
+        println!("Arguments: <dump.log> <can_interface>");
+        println!("Options:");
+        println!("  --help\tThis help message");
+        return Ok(());
+    }
+
     let iface = args.next().ok_or("missing can iface (e.g., vcan0)")?;
 
     let _no_timing = args.any(|a| a == "--no-timing");
@@ -99,12 +99,12 @@ fn main() -> Result<(), String> {
     let records = load_dump(&dump_path)?;
     println!("loaded {} frames from {}", records.len(), dump_path);
 
-    // true = respecte les timestamps relatifs, false = envoi au plus vite
+    // true = respect relative timestamps, false = send as soon as possible
     //replay_dump_on(&iface, &records, !no_timing)?;
 
     log::info!("replay done on {}", iface);
 
-    let sockfd = match SockCanHandle::open_raw(VCAN, CanTimeStamp::CLASSIC) {
+    let sockfd = match SockCanHandle::open_raw(iface.as_str(), CanTimeStamp::CLASSIC) {
         Err(error) => return Err(format!("fail opening candev {error}")),
         Ok(value) => value,
     };

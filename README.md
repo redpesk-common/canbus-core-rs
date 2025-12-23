@@ -163,6 +163,24 @@ cargo build -p can-model3
 
 All commands below assume you are at the workspace root and have a CAN interface (real or virtual) called vcan0. Replace vcan0 with your actual interface name if needed.
 
+### write frames from a log (write-can)
+
+write-can reads a text log and sends frames to a CAN interface. The exact log format follows the script’s expectations (see the comments and the regex in src/write-can.rs), typically inspired by candump output.
+
+Example:
+
+```bash
+RUST_LOG=info cargo run -p can-basic --bin write-can -- \
+  ./examples/basic/etc/candump/j1939-pgn129285.log \
+  vcan0
+```
+
+Check --help for the actual CLI options
+
+```bash
+cargo run -p can-basic --bin write-can -- --help
+```
+
 ### CAN text reader (can-read)
 
 Simple text output for incoming frames
@@ -191,24 +209,6 @@ Behavior:
 - updates rows as new frames are received,
 - shows decoded fields at a glance (depending on the implementation),
 - quit with Ctrl-C or the key described in the on-screen help.
-
-### write frames from a log (write-can)
-
-write-can reads a text log and sends frames to a CAN interface. The exact log format follows the script’s expectations (see the comments and the regex in src/write-can.rs), typically inspired by candump output.
-
-Example:
-
-```bash
-RUST_LOG=info cargo run -p can-basic --bin write-can -- \
-  --if vcan0 \
-  ./examples/basic/etc/candump/j1939-pgn129285.log
-```
-
-Check --help for the actual CLI options
-
-```bash
-cargo run -p can-basic --bin write-can -- --help
-```
 
 ### parse / normalize CAN dump (load-can-dump)
 
