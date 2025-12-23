@@ -19,12 +19,19 @@ use sockcan::prelude::*;
 /// Read CAN messages and decode them with the generated DBC parser (BCM mode).
 ///
 /// Examples:
+///
 ///   bms-display                                   # defaults: --iface vcan0 --rate 500 --watchdog 500
+///
 ///   bms-display --iface can0                      # pick real interface
+///
 ///   bms-display -i vcan0 -r 200 -w 1000           # custom timers (ms)
+///
 ///   bms-display -f 0x101                          # filter a single CAN ID (hex)
+///
 ///   bms-display -f 257                            # filter a single CAN ID (decimal)
+///
 ///   bms-display --name Voltage                # show only the 'Voltage' signal values
+///
 ///   bms-display -f 0x101 --name Voltage       # combine CAN ID + signal name filters
 #[derive(Debug, Parser)]
 #[command(name = "bms-display", version, about, author)]

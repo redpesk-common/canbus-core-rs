@@ -276,7 +276,7 @@ This script replays the BMS capture into vcan0 using canplayer. You can also run
 2. run the CLI viewer
 
 ```bash
-RUST_LOG=info cargo run -p can-bms --bin can-bms -- vcan0
+RUST_LOG=info cargo run -p can-bms --bin bms-display -- --iface vcan0
 ```
 
 The CLI viewer typically displays:
@@ -289,7 +289,7 @@ The CLI viewer typically displays:
 3. run the TUI viewer
 
 ```bash
-RUST_LOG=info cargo run -p can-bms --bin can-bms-tui -- vcan0
+RUST_LOG=info cargo run -p can-bms --bin bms-display-tui -- --iface vcan0
 ```
 
 The TUI variant shows the same information in a richer terminal UI, with panels and periodic refresh. It is a good reference for integrating ratatui with sockcan and a DBC-based signal layer.
