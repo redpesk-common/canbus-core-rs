@@ -156,6 +156,11 @@ fn main() -> Result<(), CanError> {
         // Read a BCM message (only filtered CAN IDs should arrive)
         let bcm_msg = sock.get_bcm_frame();
 
+        if matches!(bcm_msg.get_opcode(), CanBcmOpCode::RxTimeout) {
+            warn!("TIMEOUT");
+            continue;
+        }
+
         // Prepare message for DBC parsing
         let msg_data = CanMsgData {
             canid: bcm_msg.get_id()?,
