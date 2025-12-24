@@ -254,7 +254,7 @@ This example aims to illustrate:
 - how to receive and parse J1939 messages (PGN, source address, etc.),
 - basic error handling and logging.
 
-### BMS demo (can-bms and can-bms-tui)
+### Battery Management System demo (can-bms and can-bms-tui)
 
 The BMS demo uses:
 
