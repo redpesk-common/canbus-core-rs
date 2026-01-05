@@ -964,8 +964,9 @@ impl SockCanHandle {
         if rc < 0 {
             Err(CanError::new("can-ifname-fail", cglue::get_perror()))
         } else {
-            let name_ptr =
-                core::ptr::addr_of!(ifreq.ifr_ifrn.ifrn_name).cast::<std::os::raw::c_char>();
+            let name_ptr = unsafe {
+                core::ptr::addr_of!(ifreq.ifr_ifrn.ifrn_name).cast::<std::os::raw::c_char>()
+            };
 
             let cstring = unsafe { CStr::from_ptr(name_ptr) };
             match cstring.to_str() {
