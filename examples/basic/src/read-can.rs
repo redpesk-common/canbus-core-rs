@@ -31,7 +31,7 @@ fn main() -> Result<(), String> {
         }
     }
 
-    let can_if = can_if.unwrap_or(&"vcan0");
+    let can_if = can_if.unwrap_or("vcan0");
 
     println!("Using CAN interface {}", can_if);
 
