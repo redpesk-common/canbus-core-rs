@@ -618,14 +618,9 @@ impl SockCanBcm for SockCanHandle {
         // We deliberately avoid zero-initializing here to not pay the extra memset(),
         // and we are careful to never read from bytes that were not written by recvmsg().
 
-        // Precompute sizes in both usize (for copies) and isize (to compare with info.count).
-        let sz_hdr_usize = core::mem::size_of::<CanBcmHeader>();
-        let sz_std_usize = core::mem::size_of::<CanBcmOneMsg>();
-        let sz_fd_usize = core::mem::size_of::<CanFdBcmOneMsg>();
-
-        let sz_hdr = isize::try_from(sz_hdr_usize).unwrap_or(isize::MAX);
-        let sz_std = isize::try_from(sz_std_usize).unwrap_or(isize::MAX);
-        let sz_fd = isize::try_from(sz_fd_usize).unwrap_or(isize::MAX);
+        let sz_hdr = core::mem::size_of::<CanBcmHeader>() as isize;
+        let sz_std = core::mem::size_of::<CanBcmOneMsg>() as isize;
+        let sz_fd = core::mem::size_of::<CanFdBcmOneMsg>() as isize;
 
         let mut storage =
             core::mem::MaybeUninit::<[u8; mem::size_of::<CanFdBcmOneMsg>()]>::uninit();
@@ -655,10 +650,10 @@ impl SockCanBcm for SockCanHandle {
         let can_any_frame = if info.count == sz_std {
             CanAnyFrame::from(&one_msg.0.frame as *const _ as *const CanFrameRaw)
         } else if info.count == sz_fd {
-            let one_msg = unsafe { &*(&buffer as *const _ as *const CanFdBcmOneMsg) };
+            let one_msg = unsafe { &*(buffer as *const _ as *const CanFdBcmOneMsg) };
             CanAnyFrame::from(&one_msg.0.frame as *const _ as *const CanFdFrameRaw)
         } else if info.count == sz_hdr {
-            let header = unsafe { &*(&buffer as *const _ as *const CanBcmHeader) };
+            let header = unsafe { &*(buffer as *const _ as *const CanBcmHeader) };
             CanAnyFrame::None(header.0.can_id)
         } else {
             CanAnyFrame::Err(CanError::new("bcm-invalid-frame", cglue::get_perror()))
