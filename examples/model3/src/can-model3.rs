@@ -72,16 +72,16 @@ fn main() -> Result<(), CanError> {
     loop {
         count += 1;
 
-        // read a new bmc_msg (only filter canid should be received)
-        let bmc_msg = sock.get_bcm_frame();
+        // read a new bcm_msg (only filter canid should be received)
+        let bcm_msg = sock.get_bcm_frame();
 
         // prepare message dbc for parsing
         let msg_data = CanMsgData {
-            canid: bmc_msg.get_id()?,
-            stamp: bmc_msg.get_stamp(),
-            opcode: bmc_msg.get_opcode(),
-            len: bmc_msg.get_len()?,
-            data: bmc_msg.get_data()?,
+            canid: bcm_msg.get_id()?,
+            stamp: bcm_msg.get_stamp(),
+            opcode: bcm_msg.get_opcode(),
+            len: bcm_msg.get_len()?,
+            data: bcm_msg.get_data()?,
         };
 
         // try to update message data within dbc parser pool

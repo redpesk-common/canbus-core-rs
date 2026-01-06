@@ -26,8 +26,8 @@ mod utils;
 #[path = "./socket-can.rs"]
 mod sockcan;
 
-#[path = "./socket-bmc.rs"]
-mod sockbmc;
+#[path = "./socket-bcm.rs"]
+mod sockbcm;
 
 #[path = "./socket-j1939.rs"]
 mod sockj1939;
@@ -37,7 +37,7 @@ mod dbcpool;
 
 pub mod prelude {
     pub use crate::dbcpool::*;
-    pub use crate::sockbmc::*;
+    pub use crate::sockbcm::*;
     pub use crate::sockcan::*;
     pub use crate::sockj1939::*;
     pub use crate::utils::*;

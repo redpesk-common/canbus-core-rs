@@ -40,7 +40,7 @@ All examples live under `examples/` and are regular Rust binaries that depend on
   - `can-read-tui`: TUI viewer using `ratatui`.
   - `write-can`: send frames based on a text log file.
   - `load-can-dump`: import / normalize CAN dumps.
-  - `can-bmc`: Broadcast Manager (BCM) demo.
+  - `can-bcm`: Broadcast Manager (BCM) demo.
   - `can-j1939`: J1939 demo.
 - `can-bms`:
   - `can-bms`: CLI BMS viewer (DBC-based).
@@ -63,7 +63,7 @@ This repository is a Cargo workspace:
   - `src/`:
     - `sockcan-lib.rs` – library root, re-exports, `prelude` module.
     - `socket-can.rs` – raw CAN / CAN FD support.
-    - `socket-bmc.rs` – Broadcast Manager support.
+    - `socket-bcm.rs` – Broadcast Manager support.
     - `socket-j1939.rs` – J1939 support.
     - `dbcpool-mod.rs` – DBC pool and typed values.
     - `utils-mod.rs` – shared types (errors, timestamps, helpers).
@@ -163,6 +163,24 @@ cargo build -p can-model3
 
 All commands below assume you are at the workspace root and have a CAN interface (real or virtual) called vcan0. Replace vcan0 with your actual interface name if needed.
 
+### write frames from a log (write-can)
+
+write-can reads a text log and sends frames to a CAN interface. The exact log format follows the script’s expectations (see the comments and the regex in src/write-can.rs), typically inspired by candump output.
+
+Example:
+
+```bash
+RUST_LOG=info cargo run -p can-basic --bin write-can -- \
+  ./examples/basic/etc/candump/j1939-pgn129285.log \
+  vcan0
+```
+
+Check --help for the actual CLI options
+
+```bash
+cargo run -p can-basic --bin write-can -- --help
+```
+
 ### CAN text reader (can-read)
 
 Simple text output for incoming frames
@@ -192,24 +210,6 @@ Behavior:
 - shows decoded fields at a glance (depending on the implementation),
 - quit with Ctrl-C or the key described in the on-screen help.
 
-### write frames from a log (write-can)
-
-write-can reads a text log and sends frames to a CAN interface. The exact log format follows the script’s expectations (see the comments and the regex in src/write-can.rs), typically inspired by candump output.
-
-Example:
-
-```bash
-RUST_LOG=info cargo run -p can-basic --bin write-can -- \
-  --if vcan0 \
-  ./examples/basic/etc/candump/j1939-pgn129285.log
-```
-
-Check --help for the actual CLI options
-
-```bash
-cargo run -p can-basic --bin write-can -- --help
-```
-
 ### parse / normalize CAN dump (load-can-dump)
 
 load-can-dump demonstrates how to parse text-based CAN dumps and convert them into a more structured format.
@@ -224,12 +224,12 @@ cargo run -p can-basic --bin load-can-dump -- \
 
 The program reads the input log, parses CAN frames, and writes a processed representation to the output file. See src/load-can-dump.rs for the exact output format.
 
-### Broadcast Manager demo (can-bmc)
+### Broadcast Manager demo (can-bcm)
 
-can-bmc exercises the Broadcast Manager API
+can-bcm exercises the Broadcast Manager API
 
 ```bash
-RUST_LOG=info cargo run -p can-basic --bin can-bmc -- vcan0
+RUST_LOG=info cargo run -p can-basic --bin can-bcm -- vcan0
 ```
 
 It demonstrates how to:
@@ -254,7 +254,7 @@ This example aims to illustrate:
 - how to receive and parse J1939 messages (PGN, source address, etc.),
 - basic error handling and logging.
 
-### BMS demo (can-bms and can-bms-tui)
+### Battery Management System demo (can-bms and can-bms-tui)
 
 The BMS demo uses:
 
@@ -276,7 +276,7 @@ This script replays the BMS capture into vcan0 using canplayer. You can also run
 2. run the CLI viewer
 
 ```bash
-RUST_LOG=info cargo run -p can-bms --bin can-bms -- vcan0
+RUST_LOG=info cargo run -p can-bms --bin bms-display -- --iface vcan0
 ```
 
 The CLI viewer typically displays:
@@ -289,7 +289,7 @@ The CLI viewer typically displays:
 3. run the TUI viewer
 
 ```bash
-RUST_LOG=info cargo run -p can-bms --bin can-bms-tui -- vcan0
+RUST_LOG=info cargo run -p can-bms --bin bms-display-tui -- --iface vcan0
 ```
 
 The TUI variant shows the same information in a richer terminal UI, with panels and periodic refresh. It is a good reference for integrating ratatui with sockcan and a DBC-based signal layer.
@@ -348,21 +348,16 @@ use sockcan::prelude::*;
 
 For more concrete examples, look at the code in examples/basic/, examples/bms/ and examples/model3/.
 
-development and quality checks
+### development and quality checks
 
 The repo is configured for a “CI-first” workflow with:
+- rustfmt for formatting,
+- clippy for linting,
+- cargo-deny for license / dependency policy,
+- cargo-audit for known vulnerabilities,
+- a full cargo test run (including doctests).
 
-rustfmt for formatting,
-
-clippy for linting,
-
-cargo-deny for license / dependency policy,
-
-cargo-audit for known vulnerabilities,
-
-a full cargo test run (including doctests).
-
-pre-commit
+### pre-commit hooks
 
 To get the same checks locally as CI:
 

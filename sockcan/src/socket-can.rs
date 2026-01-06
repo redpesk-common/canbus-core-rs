@@ -2,7 +2,7 @@
  * Copyright (C) 2015-2023 IoT.bzh Company
  * Author: Fulup Ar Foll <fulup@iot.bzh>
  *
- * Redpesk interface code/config use MIT License and can be freely copy/modified even within proprietary code
+ * Redpesk interface code/config use MIT License and can be freely copied/modified even within proprietary code
  * License: $RP_BEGIN_LICENSE$ SPDX:MIT https://opensource.org/licenses/MIT $RP_END_LICENSE$
  *
  * References:
@@ -46,15 +46,14 @@ fn build_std_frame(id: u32, data: &[u8]) -> Result<cglue::can_frame, CanError> {
         return Err(CanError::new("can-build-std", "payload > 8 bytes; use FD"));
     }
 
-    // Zero-init then fill only the relevant fields.
     let mut f: cglue::can_frame = unsafe { mem::zeroed() };
     f.can_id = normalize_can_id(id);
-    // Classical CAN length (DLC) is stored in the anonymous union field `len`
-    f.__bindgen_anon_1.len = u8::try_from(data.len()).unwrap_or(8);
-    // Copy payload (remaining bytes already zeroed)
-    for (i, b) in data.iter().enumerate() {
-        f.data[i] = *b;
-    }
+
+    // SAFETY: data.len() <= 8 is enforced above, so this cast cannot truncate.
+    let len_u8 = data.len() as u8;
+    f.__bindgen_anon_1.len = len_u8;
+
+    f.data[..data.len()].copy_from_slice(data);
     Ok(f)
 }
 
@@ -64,13 +63,16 @@ fn build_fd_frame(id: u32, data: &[u8], flags: u8) -> Result<cglue::canfd_frame,
     if data.len() > 64 {
         return Err(CanError::new("can-build-fd", "payload > 64 bytes"));
     }
+
     let mut f: cglue::canfd_frame = unsafe { mem::zeroed() };
     f.can_id = normalize_can_id(id);
-    f.len = u8::try_from(data.len()).unwrap_or(64);
-    f.flags = flags; // e.g. BRS/ESI as needed by your app/driver
-    for (i, b) in data.iter().enumerate() {
-        f.data[i] = *b;
-    }
+
+    // SAFETY: data.len() <= 64 is enforced above, so this cast cannot truncate.
+    let len_u8 = data.len() as u8;
+    f.len = len_u8;
+    f.flags = flags;
+
+    f.data[..data.len()].copy_from_slice(data);
     Ok(f)
 }
 
@@ -127,6 +129,40 @@ pub enum CanTimeStamp {
     SOFTWARE,
 }
 
+#[inline]
+fn strip_can_id_flags(can_id: SockCanId) -> SockCanId {
+    let is_eff = (can_id & cglue::can_FLAGS_x_EFF_FLAG) != 0;
+    let id_no_flags = can_id
+        & !(cglue::can_FLAGS_x_EFF_FLAG
+            | cglue::can_FLAGS_x_RTR_FLAG
+            | cglue::can_FLAGS_x_ERR_FLAG);
+
+    if is_eff {
+        id_no_flags & cglue::can_MASK_x_EFF_MASK
+    } else {
+        id_no_flags & cglue::can_MASK_x_SFF_MASK
+    }
+}
+
+#[inline]
+fn read_exact_struct<T: Copy>(buf: &[u8]) -> Option<T> {
+    use core::{mem, ptr};
+
+    if buf.len() != mem::size_of::<T>() {
+        return None;
+    }
+
+    // SAFETY:
+    // - buf length matches T size.
+    // - destination is properly aligned for T (MaybeUninit<T>).
+    // - T: Copy prevents Drop-related UB for bytewise initialization.
+    let mut tmp = mem::MaybeUninit::<T>::uninit();
+    unsafe {
+        ptr::copy_nonoverlapping(buf.as_ptr(), tmp.as_mut_ptr().cast::<u8>(), buf.len());
+        Some(tmp.assume_init())
+    }
+}
+
 /// Classical CAN frame structure (aka CAN 2.0B)
 /// canid:   CAN ID of the frame and CAN_///_FLAG flags, see `canid_t` definition
 /// @len:      CAN frame payload length in byte (0 .. 8)
@@ -153,7 +189,8 @@ impl CanFrameRaw {
     /// > (`CAN_EFF_FLAG`, i.e. `0x8000_0000`) yourself. For 11-bit standard IDs,
     /// > keep that flag cleared.
     ///
-    /// # Parameters/// Constructs a classical CAN (2.0) frame wrapper from raw fields.
+    /// # Parameters
+    /// Constructs a classical CAN (2.0) frame wrapper from raw fields.
     ///
     /// This initializes an underlying `cglue::can_frame` with the given CAN
     /// identifier and an **explicit payload length** (`len`, 0..=8). The `data`
@@ -186,7 +223,8 @@ impl CanFrameRaw {
     ///
     /// # Example
     /// ```rust,ignore
-    /// // Exemple illustratif (ignoré par rustdoc) :
+    /// // Self-contained example (ignored by rustdoc):
+    /// use sockcan::prelude::CanFrameRaw;
     /// use sockcan::prelude::CanFrameRaw
     /// const CAN_EFF_FLAG: u32 = 0x8000_0000;
     ///
@@ -217,7 +255,7 @@ impl CanFrameRaw {
     ///
     /// # Example
     /// ```rust,ignore
-    /// // Exemple illustratif (ignoré par rustdoc) :
+    /// // Self-contained example (ignored by rustdoc):
     /// use sockcan::prelude::CanFrameRaw;
     /// const CAN_EFF_FLAG: u32 = 0x8000_0000;
     ///
@@ -239,12 +277,19 @@ impl CanFrameRaw {
             __bindgen_anon_1: cglue::can_frame__bindgen_ty_1 { len },
         })
     }
+
+    /// Creates an "empty" Classical CAN frame with the given identifier and
+    /// zeroed payload/DLC fields.
+    ///
+    /// This is equivalent to calling `CanFrameRaw::new(canid, 0, 0, 0, [0; 8])`
+    /// but expressed as a dedicated convenience constructor.
     #[must_use]
     pub fn empty(canid: u32) -> Self {
-        let mut frame: CanFrameRaw = unsafe { mem::zeroed::<Self>() };
-        frame.0.can_id = canid;
-        frame
+        // Safe: `len = 0` and a fully zeroed data buffer is a valid classical
+        // CAN frame. Flags in `canid` are taken as-is, just like in `new`.
+        Self::new(canid, 0, 0, 0, [0u8; 8])
     }
+
     #[must_use]
     pub fn as_ptr(&self) -> *mut std::ffi::c_void {
         (&raw const self.0).cast::<std::ffi::c_void>().cast_mut()
@@ -252,7 +297,7 @@ impl CanFrameRaw {
 
     #[must_use]
     pub fn get_id(&self) -> SockCanId {
-        (self.0.can_id as SockCanId) & !CAN_EFF_FLAG
+        strip_can_id_flags(self.0.can_id as SockCanId)
     }
 
     #[must_use]
@@ -307,7 +352,7 @@ impl CanFdFrameRaw {
     /// let data = [0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08, 0x09,0x0A,0x0B,0x0C,
     ///             0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
     ///             0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
-    /// let flags: u8 = 0; // pas de BRS/ESI dans l'exemple
+    /// let flags: u8 = 0; // no BRS/ESI in this example.
     /// let f_fd = CanFdFrameRaw::new(ext_id, 12, flags, 0, 0, data);
     ///
     /// // Standard FD frame (no EFF flag), 3-byte payload, no BRS
@@ -335,11 +380,16 @@ impl CanFdFrameRaw {
         })
     }
 
+    /// Creates an "empty" CAN FD frame with the given identifier, zero DLC,
+    /// zero flags and a fully zeroed payload.
+    ///
+    /// This is a convenience wrapper around `CanFdFrameRaw::new` and avoids
+    /// relying on `mem::zeroed::<Self>()`.
     #[must_use]
     pub fn empty(canid: u32) -> Self {
-        let mut frame: CanFdFrameRaw = unsafe { mem::zeroed::<Self>() };
-        frame.0.can_id = canid;
-        frame
+        // Safe: `len = 0` and a fully zeroed buffer is a valid CAN FD frame.
+        // Flags and reserved fields are explicitly set to 0.
+        Self::new(canid, 0, 0, 0, 0, [0u8; 64])
     }
 
     #[must_use]
@@ -349,7 +399,7 @@ impl CanFdFrameRaw {
 
     #[must_use]
     pub fn get_id(&self) -> SockCanId {
-        self.0.can_id as SockCanId
+        strip_can_id_flags(self.0.can_id as SockCanId)
     }
 
     #[must_use]
@@ -401,7 +451,7 @@ impl CanFdFrameRaw {
 ///
 /// # Examples
 /// ```rust,ignore
-/// // Exemple auto-contenu (ignoré par rustdoc) :
+/// // Self-contained example (ignored by rustdoc):
 /// use sockcan::prelude::CanAnyFrame;
 /// let msg = CanAnyFrame::None(0);
 /// match &msg {
@@ -426,9 +476,9 @@ impl CanFdFrameRaw {
 /// }
 /// ```
 pub enum CanAnyFrame {
-    /// Classical CAN frame (CAN 2.0B).
-    RawFd(CanFdFrameRaw),
     /// CAN FD frame (up to 64 bytes).
+    RawFd(CanFdFrameRaw),
+    /// Classical CAN frame (CAN 2.0B, up to 8 bytes).
     RawStd(CanFrameRaw),
     /// I/O or decode error while fetching a frame.
     Err(CanError),
@@ -471,7 +521,7 @@ impl CanAnyFrame {
             CanAnyFrame::RawFd(frame) => Ok(frame.get_data()),
             CanAnyFrame::RawStd(frame) => Ok(frame.get_data()),
             CanAnyFrame::Err(error) => Err(error.clone()),
-            CanAnyFrame::None(_canid) => Ok(&[0]),
+            CanAnyFrame::None(_canid) => Ok(&[]), // empty payload
         }
     }
 }
@@ -497,8 +547,8 @@ impl From<*const CanFrameRaw> for CanAnyFrame {
 }
 
 impl From<*const CanFdFrameRaw> for CanAnyFrame {
-    // La signature de `From::from` ne peut pas être `unsafe`, on documente
-    // et on désactive localement l’avertissement Clippy.
+    // The signature of `From::from` cannot be `unsafe`, so we document the
+    // expectations and locally disable the relevant Clippy warning.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     fn from(src: *const CanFdFrameRaw) -> Self {
         let dst = unsafe {
@@ -683,10 +733,10 @@ impl CanIFaceFrom<&str> for SockCanHandle {
         let iname = iface.as_bytes();
 
         for (idx, &b) in iname.iter().take(cglue::can_SOCK_x_IFACE_LEN as usize).enumerate() {
-            // Évite cast_possible_wrap: on borne aux valeurs ASCII sûres
+            // Avoid `cast_possible_wrap`: clamp to a safe ASCII range when casting.
             let ch: c_char = match i8::try_from(b) {
                 Ok(v) => v as c_char,
-                Err(_) => 0 as c_char, // ou `continue` si tu préfères ignorer
+                Err(_) => 0 as c_char,
             };
 
             unsafe {
@@ -709,6 +759,90 @@ impl CanIFaceFrom<&str> for SockCanHandle {
 impl CanIFaceFrom<u32> for SockCanHandle {
     fn map_can_iface(_sock: i32, iface: u32) -> i32 {
         i32::try_from(iface).unwrap_or(i32::MAX)
+    }
+}
+
+/// Classify a raw buffer coming from the CAN socket into a `CanAnyFrame`.
+///
+/// This helper does **not** perform any I/O by itself; it only interprets
+/// `buffer[..count]` as either a classical CAN frame, a CAN FD frame, or an error.
+///
+/// # Parameters
+/// - `buffer`: raw bytes previously read from the socket.
+/// - `count`: number of bytes effectively read (as returned by `read`/`recv`).
+///
+/// # Returns
+/// - `CanAnyFrame::RawStd` if the size matches a `CanFrameRaw`
+/// - `CanAnyFrame::RawFd` if the size matches a `CanFdFrameRaw`
+/// - `CanAnyFrame::Err` otherwise.
+#[inline]
+fn classify_raw_frame(buffer: &[u8], count: isize) -> CanAnyFrame {
+    if count < 0 {
+        return CanAnyFrame::Err(CanError::new("can-read-fail", cglue::get_perror()));
+    }
+
+    let count_usize = match usize::try_from(count) {
+        Ok(v) => v,
+        Err(_) => {
+            return CanAnyFrame::Err(CanError::new(
+                "can-invalid-count",
+                "byte count from read does not fit in usize",
+            ));
+        },
+    };
+
+    // Fast reject if the caller-provided count exceeds the available slice length.
+    if count_usize > buffer.len() {
+        return CanAnyFrame::Err(CanError::new(
+            "can-short-buffer",
+            "read count exceeds provided buffer length",
+        ));
+    }
+
+    let buf = &buffer[..count_usize];
+
+    if let Some(raw) = read_exact_struct::<cglue::can_frame>(buf) {
+        return CanAnyFrame::RawStd(CanFrameRaw(raw));
+    }
+
+    if let Some(raw) = read_exact_struct::<cglue::canfd_frame>(buf) {
+        return CanAnyFrame::RawFd(CanFdFrameRaw(raw));
+    }
+
+    CanAnyFrame::Err(CanError::new("can-invalid-frame", "unexpected CAN frame size"))
+}
+
+/// Decode a raw read() buffer into a CAN frame variant (Classic/FD) or an error.
+///
+/// This performs no I/O; it only interprets `buffer[..count]`.
+pub fn decode_raw_frame(buffer: &[u8], count: isize) -> CanAnyFrame {
+    classify_raw_frame(buffer, count)
+}
+
+fn setsockopt_value<T>(
+    sockfd: i32,
+    level: i32,
+    optname: i32,
+    value: &T,
+    err_tag: &str,
+) -> Result<(), CanError> {
+    let optlen = cglue::socklen_t::try_from(core::mem::size_of::<T>())
+        .map_err(|_| CanError::new(err_tag, "setsockopt value size does not fit in socklen_t"))?;
+
+    let status = unsafe {
+        cglue::setsockopt(
+            sockfd,
+            level,
+            optname,
+            (value as *const T).cast::<std::ffi::c_void>(),
+            optlen,
+        )
+    };
+
+    if status < 0 {
+        Err(CanError::new(err_tag, cglue::get_perror()))
+    } else {
+        Ok(())
     }
 }
 
@@ -797,6 +931,7 @@ impl SockCanHandle {
     pub fn as_rawfd(&self) -> i32 {
         self.sockfd
     }
+
     /// Returns the network interface name (e.g., `"can0"`) for a given interface index.
     ///
     /// Internally this queries the kernel (e.g., via `ioctl(SIOCGIFNAME)` or an
@@ -817,8 +952,12 @@ impl SockCanHandle {
     /// - an ABI mismatch occurs (unexpected struct layout/size) causing the query to fail;
     /// - any other unexpected OS error is reported while fetching the interface name.
     pub fn get_ifname(&self, iface: i32) -> Result<String, CanError> {
-        let mut ifreq: cglue::ifreq = unsafe { mem::MaybeUninit::uninit().assume_init() };
-        ifreq.ifr_ifru.ifru_ivalue /* ifr_index */= iface;
+        // Zero-init is safe here: kernel will overwrite the fields it needs,
+        // and a zeroed name buffer is correctly NUL-terminated if the kernel
+        // writes a shorter string.
+        let mut ifreq: cglue::ifreq = unsafe { mem::zeroed() };
+        ifreq.ifr_ifru.ifru_ivalue /* ifr_index */ = iface;
+
         let rc =
             unsafe { cglue::ioctl(self.sockfd, u64::from(cglue::can_SOCK_x_SIOCGIFNAME), &ifreq) };
 
@@ -828,6 +967,7 @@ impl SockCanHandle {
             let name_ptr = unsafe {
                 core::ptr::addr_of!(ifreq.ifr_ifrn.ifrn_name).cast::<std::os::raw::c_char>()
             };
+
             let cstring = unsafe { CStr::from_ptr(name_ptr) };
             match cstring.to_str() {
                 Err(error) => Err(CanError::new("can-ifname-invalid", error.to_string())),
@@ -835,6 +975,7 @@ impl SockCanHandle {
             }
         }
     }
+
     /// Enables or disables non-blocking mode on the underlying CAN socket.
     ///
     /// When non-blocking mode is disabled (`blocking = true`), I/O operations
@@ -894,46 +1035,25 @@ impl SockCanHandle {
     /// - the socket handle is invalid or not a CAN RAW socket;
     /// - the kernel rejects the option value or size (ABI mismatch).
     pub fn set_timeout(&mut self, read_ms: i64, write_ms: i64) -> Result<&mut Self, CanError> {
+        let level = i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX);
+
         if read_ms > 0 {
             let timout =
                 cglue::timeval { tv_sec: read_ms / 1000, tv_usec: read_ms * 1000 % 1_000_000 };
-            unsafe {
-                let status = cglue::setsockopt(
-                    self.sockfd,
-                    i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX),
-                    i32::try_from(cglue::can_SOCK_x_SO_RCVTIMEO).unwrap_or(i32::MAX),
-                    core::ptr::addr_of!(timout).cast::<::std::os::raw::c_void>(),
-                    cglue::socklen_t::try_from(mem::size_of::<cglue::timeval>())
-                        .unwrap_or(u32::MAX),
-                );
-
-                if status < 0 {
-                    return Err(CanError::new("can-read-fail", cglue::get_perror()));
-                }
-            }
+            let optname = i32::try_from(cglue::can_SOCK_x_SO_RCVTIMEO).unwrap_or(i32::MAX);
+            setsockopt_value(self.sockfd, level, optname, &timout, "can-read-fail")?;
         }
 
         if write_ms > 0 {
             let timout =
                 cglue::timeval { tv_sec: write_ms / 1000, tv_usec: write_ms * 1000 % 1_000_000 };
-            unsafe {
-                let status = cglue::setsockopt(
-                    self.sockfd,
-                    i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX),
-                    i32::try_from(cglue::can_SOCK_x_SO_SNDTIMEO).unwrap_or(i32::MAX),
-                    core::ptr::addr_of!(timout).cast::<::std::os::raw::c_void>(),
-                    cglue::socklen_t::try_from(mem::size_of::<cglue::timeval>())
-                        .unwrap_or(u32::MAX),
-                );
-
-                if status < 0 {
-                    return Err(CanError::new("can-read-fail", cglue::get_perror()));
-                }
-            }
+            let optname = i32::try_from(cglue::can_SOCK_x_SO_SNDTIMEO).unwrap_or(i32::MAX);
+            setsockopt_value(self.sockfd, level, optname, &timout, "can-read-fail")?;
         }
 
         Ok(self)
     }
+
     /// Enables or disables CAN loopback on the RAW socket.
     ///
     /// When loopback is enabled, frames sent by this socket can be received back
@@ -954,18 +1074,10 @@ impl SockCanHandle {
     /// - the option value/size does not match what the kernel expects.
     pub fn set_loopback(&mut self, loopback: bool) -> Result<&mut Self, CanError> {
         let flag = i32::from(loopback);
-        let status = unsafe {
-            cglue::setsockopt(
-                self.sockfd,
-                i32::try_from(cglue::can_RAW_x_SOL_CAN_RAW).unwrap_or(i32::MAX),
-                i32::try_from(cglue::can_RAW_x_RECV_OWN_MSGS).unwrap_or(i32::MAX),
-                core::ptr::addr_of!(flag).cast::<std::ffi::c_void>(),
-                cglue::socklen_t::try_from(mem::size_of::<i32>()).unwrap_or(u32::MAX),
-            )
-        };
-        if status < 0 {
-            return Err(CanError::new("can-loopback-fail", cglue::get_perror()));
-        }
+        let level = i32::try_from(cglue::can_RAW_x_SOL_CAN_RAW).unwrap_or(i32::MAX);
+        let optname = i32::try_from(cglue::can_RAW_x_RECV_OWN_MSGS).unwrap_or(i32::MAX);
+
+        setsockopt_value(self.sockfd, level, optname, &flag, "can-loopback-fail")?;
         Ok(self)
     }
     /// Enables kernel timestamping on the RAW CAN socket.
@@ -986,67 +1098,44 @@ impl SockCanHandle {
     /// - the option value/size does not match what the kernel expects;
     /// - the socket handle is invalid or not a CAN RAW socket.
     pub fn set_timestamp(&mut self, timestamp: CanTimeStamp) -> Result<&mut Self, CanError> {
+        let level = i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX);
+        let err_tag = "can-setsock-stamp-fail";
+
         let status = match timestamp {
             CanTimeStamp::SOFTWARE => {
                 let flag = cglue::can_RAW_x_SOF_TIMESTAMPING_RX_SOFTWARE;
-                unsafe {
-                    cglue::setsockopt(
-                        self.sockfd,
-                        i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX),
-                        i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPING).unwrap_or(i32::MAX),
-                        (&raw const flag).cast::<std::ffi::c_void>(),
-                        cglue::socklen_t::try_from(mem::size_of::<i32>()).unwrap_or(u32::MAX),
-                    )
-                }
+                let optname = i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPING).unwrap_or(i32::MAX);
+                setsockopt_value(self.sockfd, level, optname, &flag, err_tag)
             },
             CanTimeStamp::HARDWARE => {
                 let flag = cglue::can_RAW_x_SOF_TIMESTAMPING_RX_HARDWARE;
-                unsafe {
-                    cglue::setsockopt(
-                        self.sockfd,
-                        i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX),
-                        i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPING).unwrap_or(i32::MAX),
-                        (&raw const flag).cast::<std::ffi::c_void>(),
-                        cglue::socklen_t::try_from(mem::size_of::<i32>()).unwrap_or(u32::MAX),
-                    )
-                }
+                let optname = i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPING).unwrap_or(i32::MAX);
+                setsockopt_value(self.sockfd, level, optname, &flag, err_tag)
             },
             CanTimeStamp::NANOSEC => {
-                let flag = 1_u32;
-                unsafe {
-                    cglue::setsockopt(
-                        self.sockfd,
-                        i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX),
-                        i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPNS).unwrap_or(i32::MAX),
-                        (&raw const flag).cast::<std::ffi::c_void>(),
-                        cglue::socklen_t::try_from(mem::size_of::<i32>()).unwrap_or(u32::MAX),
-                    )
-                }
+                let flag: u32 = 1;
+                let optname = i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPNS).unwrap_or(i32::MAX);
+                setsockopt_value(self.sockfd, level, optname, &flag, err_tag)
             },
             CanTimeStamp::CLASSIC => {
                 let flag: u32 = 1;
-                unsafe {
-                    cglue::setsockopt(
-                        self.sockfd,
-                        i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX),
-                        i32::try_from(cglue::can_RAW_x_SO_TIMESTAMP).unwrap_or(i32::MAX),
-                        (&raw const flag).cast::<std::ffi::c_void>(),
-                        cglue::socklen_t::try_from(core::mem::size_of::<u32>()).unwrap_or(u32::MAX),
-                    )
-                }
+                let optname = i32::try_from(cglue::can_RAW_x_SO_TIMESTAMP).unwrap_or(i32::MAX);
+                setsockopt_value(self.sockfd, level, optname, &flag, err_tag)
             },
-            CanTimeStamp::NONE => 0,
+            CanTimeStamp::NONE => Ok(()),
         };
 
-        if status < 0 {
-            return Err(CanError::new("can-setsock-stamp-fail", cglue::get_perror()));
-        }
-        Ok(self)
+        status.map(|()| self)
     }
+
     /// Enables kernel error monitoring on the RAW CAN socket using `mask`.
     ///
-    /// Sets the CAN error-mask so that error frames matching `mask` are reported
-    /// by the socket (e.g., bus-off, error-passive, tx-timeout).
+    /// Internally this configures the CAN RAW error filter (`CAN_RAW_ERR_FILTER`)
+    /// so that error frames matching the provided bitmask are delivered on this
+    /// socket (e.g. bus-off, tx-timeout, bus error).
+    ///
+    /// The numeric value used here (2) is the stable Linux UAPI constant:
+    ///   `#define CAN_RAW_ERR_FILTER 2` (see `include/uapi/linux/can/raw.h`).
     ///
     /// # Parameters
     /// - `mask`: Bitmask of error conditions to monitor (see `CanErrorMask`).
@@ -1056,66 +1145,64 @@ impl SockCanHandle {
     ///
     /// # Errors
     /// Returns a `CanError` if:
-    /// - the underlying `setsockopt` call fails (e.g., due to insufficient
-    ///   privileges, invalid arguments, or lack of kernel support);
-    /// - the provided mask is empty/invalid for this platform;
-    /// - the socket handle is not a valid CAN RAW socket;
-    /// - the size of the option value does not match what the kernel expects.
+    /// - the underlying `setsockopt` call fails (insufficient privileges,
+    ///   unsupported option, invalid descriptor, etc.);
+    /// - the socket handle is not a valid CAN RAW socket.
     pub fn set_monitoring(&mut self, mask: &CanErrorMask) -> Result<&mut Self, CanError> {
-        let flag = mask.bits();
-        let status = unsafe {
-            cglue::setsockopt(
-                self.sockfd,
-                i32::try_from(cglue::can_RAW_x_SOL_CAN_RAW).unwrap_or(i32::MAX),
-                i32::try_from(mask.bits()).unwrap_or(i32::MAX),
-                (&raw const flag).cast::<std::ffi::c_void>(),
-                cglue::socklen_t::try_from(std::mem::size_of::<u32>()).unwrap_or(u32::MAX),
-            )
-        };
-        if status < 0 {
-            return Err(CanError::new("can-setsock-err-fail", cglue::get_perror()));
-        }
+        // Linux UAPI: include/uapi/linux/can/raw.h
+        //   #define CAN_RAW_FILTER     1
+        //   #define CAN_RAW_ERR_FILTER 2
+        // Your bindings expose CAN_RAW_FILTER, but not CAN_RAW_ERR_FILTER,
+        // so we fall back to the well-defined numeric constant here.
+        const CAN_RAW_ERR_FILTER: i32 = 2;
+
+        let err_mask = mask.bits();
+        let level = i32::try_from(cglue::can_RAW_x_SOL_CAN_RAW).unwrap_or(i32::MAX);
+        let optname = CAN_RAW_ERR_FILTER;
+
+        setsockopt_value(self.sockfd, level, optname, &err_mask, "can-setsock-err-fail")?;
         Ok(self)
     }
 
     pub fn get_any_frame(&self) -> CanAnyFrame {
-        #[allow(invalid_value)]
-        let buffer = [0u8; cglue::can_MTU_x_FD_MTU as usize];
+        let mut buffer = [0u8; cglue::can_MTU_x_FD_MTU as usize];
+
         let count = unsafe {
-            cglue::read(
-                self.sockfd,
-                (&raw const buffer).cast::<std::ffi::c_void>().cast_mut(),
-                cglue::can_MTU_x_FD_MTU as usize,
-            )
+            cglue::read(self.sockfd, buffer.as_mut_ptr().cast::<std::ffi::c_void>(), buffer.len())
         };
 
-        let sz_std = isize::try_from(std::mem::size_of::<CanFrameRaw>()).unwrap_or(isize::MAX);
-        let sz_fd = isize::try_from(std::mem::size_of::<CanFdFrameRaw>()).unwrap_or(isize::MAX);
-
-        #[allow(clippy::cast_ptr_alignment)]
-        if count == sz_std {
-            CanAnyFrame::from((&raw const buffer).cast::<CanFrameRaw>())
-        } else if count == sz_fd {
-            CanAnyFrame::from((&raw const buffer).cast::<CanFdFrameRaw>())
-        } else {
-            CanAnyFrame::Err(CanError::new("can-invalid-frame", cglue::get_perror()))
-        }
+        classify_raw_frame(&buffer[..], count)
     }
 
+    /// Low-level receive helper reading a raw CAN/CAN FD frame into `buffer`
+    /// and returning metadata about the receive operation.
+    ///
+    /// This function:
+    /// - calls `recvmsg()` on the underlying socket,
+    /// - fills the caller-provided `buffer` with the received bytes,
+    /// - extracts the interface index, timestamp, and optional J1939 metadata
+    ///   from the ancillary data (control messages),
+    /// - and reports the outcome in a `CanRecvInfo` structure.
+    ///
+    /// It does **not** attempt to interpret the payload as a CAN frame;
+    /// higher-level helpers (e.g. `get_can_frame` / `classify_raw_frame`) are
+    /// responsible for decoding the raw bytes into `CanAnyFrame`.
     pub fn get_raw_frame(&self, buffer: &mut [u8]) -> CanRecvInfo {
-        let mut info: CanRecvInfo = unsafe { mem::zeroed::<CanRecvInfo>() };
-        let _size = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
-
+        // These are C-ABI types coming from the bindings; zero-initialization is
+        // correct and required by the kernel for recvmsg()/CMSG parsing.
         let mut control: cglue::can_stamp_msg = unsafe { std::mem::zeroed() };
         let mut canaddr: cglue::sockaddr_can = unsafe { std::mem::zeroed() };
         let mut msg_hdr: cglue::msghdr = unsafe { std::mem::zeroed() };
 
         msg_hdr.msg_flags = 0;
+
+        // I/O vector describing the user buffer where payload bytes will be stored.
         let mut iov = cglue::iovec { iov_base: buffer.as_mut_ptr().cast(), iov_len: buffer.len() };
 
         msg_hdr.msg_iov = core::ptr::addr_of_mut!(iov);
         msg_hdr.msg_iovlen = 1;
 
+        // Name (sockaddr_can) and control (timestamp/J1939 ancillary data) setup.
         msg_hdr.msg_namelen =
             cglue::socklen_t::try_from(std::mem::size_of::<cglue::sockaddr_can>())
                 .unwrap_or(u32::MAX);
@@ -1123,77 +1210,89 @@ impl SockCanHandle {
         msg_hdr.msg_control = core::ptr::addr_of_mut!(control).cast::<std::ffi::c_void>();
         msg_hdr.msg_controllen = std::mem::size_of::<cglue::can_stamp_msg>();
 
-        info.count = unsafe {
+        // === Single unsafe syscall: recvmsg() reads into `buffer` and fills `msg_hdr`. ===
+        let count = unsafe {
             cglue::recvmsg(self.sockfd, (&raw const msg_hdr).cast::<cglue::msghdr>().cast_mut(), 0)
         };
 
-        if msg_hdr.msg_namelen >= 8 {
-            let _mutcanaddr = unsafe { &*msg_hdr.msg_name.cast::<cglue::sockaddr_can>() };
-            info.iface = canaddr.can_ifindex;
+        // Interface index: if the kernel filled the sockaddr, we can trust can_ifindex.
+        let namelen_min = cglue::socklen_t::try_from(core::mem::size_of::<cglue::sockaddr_can>())
+            .unwrap_or(u32::MAX);
+        let mut iface_index =
+            if msg_hdr.msg_namelen >= namelen_min { canaddr.can_ifindex } else { 0 };
+
+        // On I/O error, return early with an error-typed CanRecvInfo.
+        if count < 0 {
+            return CanRecvInfo {
+                proto: CanProtoInfo::Error(CanError::new("can_read_frame", cglue::get_perror())),
+                stamp: 0,
+                count,
+                iface: iface_index,
+            };
         }
 
-        if info.count < 0 {
-            info.proto = CanProtoInfo::Error(CanError::new("can_read_frame", cglue::get_perror()));
-            return info;
-        }
+        // Values that will be filled from ancillary data (timestamps, J1939 info).
+        let mut stamp: u64 = 0;
+        let mut proto = CanProtoInfo::None;
 
-        // ref: https://github.com/torvalds/linux/blob/master/tools/testing/selftests/net/timestamping.c
-        //let mut cmsg = unsafe { cglue::CMSG_FIRSTHDR(&raw const msg_hdr) };
+        // References: https://github.com/torvalds/linux/blob/master/tools/testing/selftests/net/timestamping.c
         let mut safe_msg = cglue::CMSG_FIRSTHDR(&raw const msg_hdr);
 
+        // Convert constants once (outside the loop) for clarity and to avoid duplication.
+        let sol_socket: i32 = i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX);
+        let so_timestamping: i32 =
+            i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPING).unwrap_or(i32::MAX);
+        let so_timestamp_new: i32 =
+            i32::try_from(cglue::can_RAW_x_SO_TIMESTAMP_NEW).unwrap_or(i32::MAX);
+        let so_timestampns: i32 =
+            i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPNS).unwrap_or(i32::MAX);
+        let so_timestamp: i32 = i32::try_from(cglue::can_RAW_x_SO_TIMESTAMP).unwrap_or(i32::MAX);
+
+        let sol_can_j1939: i32 =
+            i32::try_from(cglue::can_J1939_x_SOL_CAN_J1939).unwrap_or(i32::MAX);
+        let scm_dest_addr: i32 =
+            i32::try_from(cglue::can_J1939_x_SCM_DEST_ADDR).unwrap_or(i32::MAX);
+        let scm_dest_name: i32 =
+            i32::try_from(cglue::can_J1939_x_SCM_DEST_NAME).unwrap_or(i32::MAX);
+
+        // Walk the control message chain and extract:
+        // - timestamp information (SO_TIMESTAMP / SO_TIMESTAMPNS / SO_TIMESTAMPING),
+        // - optional J1939 metadata (source/destination, PGN).
         while !safe_msg.is_null() {
             let c_msg = unsafe { &*safe_msg };
-
-            // Constants converties en i32 une fois pour toutes (évite cast-sign-loss dans les comparaisons)
-            let sol_socket: i32 = i32::try_from(cglue::can_SOCK_x_SOL_SOCKET).unwrap_or(i32::MAX);
-            let so_timestamping: i32 =
-                i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPING).unwrap_or(i32::MAX);
-            let so_timestamp_new: i32 =
-                i32::try_from(cglue::can_RAW_x_SO_TIMESTAMP_NEW).unwrap_or(i32::MAX);
-            let so_timestampns: i32 =
-                i32::try_from(cglue::can_RAW_x_SO_TIMESTAMPNS).unwrap_or(i32::MAX);
-            let so_timestamp: i32 =
-                i32::try_from(cglue::can_RAW_x_SO_TIMESTAMP).unwrap_or(i32::MAX);
-
-            let sol_can_j1939: i32 =
-                i32::try_from(cglue::can_J1939_x_SOL_CAN_J1939).unwrap_or(i32::MAX);
-            let scm_dest_addr: i32 =
-                i32::try_from(cglue::can_J1939_x_SCM_DEST_ADDR).unwrap_or(i32::MAX);
-            let scm_dest_name: i32 =
-                i32::try_from(cglue::can_J1939_x_SCM_DEST_NAME).unwrap_or(i32::MAX);
 
             if c_msg.cmsg_level == sol_socket {
                 let ctype = c_msg.cmsg_type;
 
-                // Trois bras identiques fusionnés avec ||
+                // Newer timestamping APIs: we read a `timespec` and keep your existing
+                // microsecond-style scaling (sec * 1_000_000 + nsec).
                 if ctype == so_timestamping || ctype == so_timestamp_new || ctype == so_timestampns
                 {
-                    // lire timespec sans exigence d’alignement strict
                     let ts = unsafe {
                         core::ptr::read_unaligned(cglue::CMSG_DATA(c_msg).cast::<cglue::timespec>())
                     };
                     let sec = u64::try_from(ts.tv_sec).unwrap_or(0);
                     let nsec = u64::try_from(ts.tv_nsec).unwrap_or(0);
-                    info.stamp = sec.saturating_mul(1_000_000).saturating_add(nsec);
+                    stamp = sec.saturating_mul(1_000_000).saturating_add(nsec);
                     break;
                 } else if ctype == so_timestamp {
-                    // lire timeval sans exigence d’alignement strict
+                    // Legacy timeval-based timestamp: sec * 1_000_000 + usec
                     let tv = unsafe {
                         core::ptr::read_unaligned(cglue::CMSG_DATA(c_msg).cast::<cglue::timeval>())
                     };
                     let sec = u64::try_from(tv.tv_sec).unwrap_or(0);
                     let usec = u64::try_from(tv.tv_usec).unwrap_or(0);
-                    info.stamp = sec.saturating_mul(1_000_000).saturating_add(usec);
+                    stamp = sec.saturating_mul(1_000_000).saturating_add(usec);
                     break;
                 }
             } else if c_msg.cmsg_level == sol_can_j1939 {
-                info.iface = canaddr.can_ifindex;
+                // J1939 ancillary data: we consider the sockaddr_can valid and
+                // reuse its interface index.
+                iface_index = canaddr.can_ifindex;
 
-                let j1939_src = unsafe {
-                    CanJ1939Header {
-                        name: canaddr.can_addr.j1939.name,
-                        addr: canaddr.can_addr.j1939.addr,
-                    }
+                let j1939_src = CanJ1939Header {
+                    name: unsafe { canaddr.can_addr.j1939.name },
+                    addr: unsafe { canaddr.can_addr.j1939.addr },
                 };
                 let mut j1939_dst = CanJ1939Header { name: 0, addr: 0 };
 
@@ -1207,51 +1306,54 @@ impl SockCanHandle {
                     j1939_dst.name = name;
                 }
 
-                info.proto = CanProtoInfo::J1939(CanJ1939Info {
+                proto = CanProtoInfo::J1939(CanJ1939Info {
                     src: j1939_src,
                     dst: j1939_dst,
                     pgn: unsafe { canaddr.can_addr.j1939.pgn },
                 });
             }
 
+            // Advance to the next control message in the chain.
             safe_msg = cglue::CMSG_NXTHDR(&raw const msg_hdr, core::ptr::from_ref(c_msg));
         }
-        info
+
+        CanRecvInfo { proto, stamp, count, iface: iface_index }
     }
 
+    /// High-level receive helper returning a decoded CAN/CAN FD frame
+    /// together with interface index and timestamp.
+    ///
+    /// Internally this function:
+    /// - calls [`get_raw_frame`] to perform the actual `recvmsg()` into a
+    ///   stack-allocated buffer,
+    /// - classifies the payload as Classical CAN, CAN FD, or error using
+    ///   [`classify_raw_frame`],
+    /// - and wraps the result in a [`SockCanMsg`] (frame + iface + stamp).
+    ///
+    /// Any I/O failure will be reflected as `CanAnyFrame::Err` with the
+    /// original error propagated from [`get_raw_frame`], if available.
     pub fn get_can_frame(&self) -> SockCanMsg {
+        // Temporary buffer large enough for both classic and FD frames.
         let mut buffer: [u8; cglue::can_MTU_x_FD_MTU as usize] =
             [0u8; cglue::can_MTU_x_FD_MTU as usize];
+
+        // Low-level receive: fills `buffer` and returns metadata (iface, stamp, count, proto).
         let info = self.get_raw_frame(&mut buffer);
 
-        let std_sz = isize::try_from(core::mem::size_of::<CanFrameRaw>()).unwrap_or(isize::MAX);
-        let fd_sz = isize::try_from(core::mem::size_of::<CanFdFrameRaw>()).unwrap_or(isize::MAX);
-        let can_any_frame = if info.count == std_sz {
-            let mut tmp = core::mem::MaybeUninit::<CanFrameRaw>::uninit();
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    buffer.as_ptr(),
-                    tmp.as_mut_ptr().cast::<u8>(),
-                    core::mem::size_of::<CanFrameRaw>(),
-                );
-                CanAnyFrame::RawStd(tmp.assume_init())
-            }
-        } else if info.count == fd_sz {
-            let mut tmp = core::mem::MaybeUninit::<CanFdFrameRaw>::uninit();
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    buffer.as_ptr(),
-                    tmp.as_mut_ptr().cast::<u8>(),
-                    core::mem::size_of::<CanFdFrameRaw>(),
-                );
-                CanAnyFrame::RawFd(tmp.assume_init())
+        // On I/O error, prefer the error reported by `get_raw_frame` (if any).
+        let frame = if info.count < 0 {
+            match info.proto {
+                CanProtoInfo::Error(e) => CanAnyFrame::Err(e),
+                _ => CanAnyFrame::Err(CanError::new("can-read-fail", cglue::get_perror())),
             }
         } else {
-            CanAnyFrame::Err(CanError::new("can-invalid-frame", cglue::get_perror()))
+            // Normal path: classify `buffer[..count]` as Std / FD / invalid.
+            classify_raw_frame(&buffer[..], info.count)
         };
 
-        SockCanMsg { frame: can_any_frame, iface: info.iface, stamp: info.stamp }
+        SockCanMsg { frame, iface: info.iface, stamp: info.stamp }
     }
+
     /// Low-level send for Classical CAN
     pub fn send_std(&self, id: u32, data: &[u8]) -> Result<(), CanError> {
         let frame = build_std_frame(id, data)?;
@@ -1385,5 +1487,218 @@ impl SockCanFilter {
             return Err(CanError::new("fail-socketcan-bind", cglue::get_perror()));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_frame_builds_classic_frame_with_correct_fields() {
+        // Given an 11-bit standard CAN identifier and an 8-byte payload
+        let id: u32 = 0x123;
+        let data: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+
+        let frame =
+            generate_frame(id, &data[..]).expect("classic CAN frame should be built successfully");
+
+        match frame {
+            CanAnyFrame::RawStd(raw) => {
+                // Underlying C frame
+                let inner = raw.0;
+
+                // ID must be normalized by normalize_can_id
+                let expected_id = normalize_can_id(id);
+                assert_eq!(
+                    inner.can_id, expected_id,
+                    "CAN ID should be normalized for classic frames"
+                );
+
+                // DLC/length must match payload length (0..=8):
+                // use the safe accessor instead of touching the union directly
+                let len = raw.get_len() as usize;
+                assert_eq!(
+                    len,
+                    data.len(),
+                    "DLC/len should match the payload size for classic frames"
+                );
+
+                // Only the first `len` bytes are considered payload
+                assert_eq!(
+                    &inner.data[..len],
+                    &data[..],
+                    "payload bytes should match the input buffer"
+                );
+            },
+            _ => panic!("expected CanAnyFrame::RawStd for payload <= 8 bytes"),
+        }
+    }
+
+    #[test]
+    fn generate_frame_builds_fd_frame_with_correct_fields() {
+        // Given a payload > 8 bytes, generate_frame must build a CAN FD frame
+        let id: u32 = 0x123;
+        let data: [u8; 12] = [0xAA; 12];
+
+        let frame =
+            generate_frame(id, &data[..]).expect("FD frame should be built for len > 8 bytes");
+
+        match frame {
+            CanAnyFrame::RawFd(raw_fd) => {
+                let inner = raw_fd.0;
+
+                // ID must also be normalized
+                let expected_id = normalize_can_id(id);
+                assert_eq!(
+                    inner.can_id, expected_id,
+                    "CAN FD ID should be normalized by normalize_can_id"
+                );
+
+                // FD length must match payload length (0..=64)
+                let len = inner.len as usize;
+                assert_eq!(len, data.len(), "FD length field must match the payload size");
+
+                // Only the first `len` bytes are the actual payload
+                assert_eq!(
+                    &inner.data[..len],
+                    &data[..],
+                    "FD payload bytes should match the input buffer"
+                );
+            },
+            _ => panic!("expected CanAnyFrame::RawFd for payload > 8 bytes"),
+        }
+    }
+
+    #[test]
+    fn generate_frame_errors_for_payload_beyond_fd_limit() {
+        // 65 bytes is above the CAN FD payload limit (64 bytes)
+        let id: u32 = 0x123;
+        let data = [0u8; 65];
+
+        let res = generate_frame(id, &data[..]);
+
+        assert!(res.is_err(), "generate_frame must return Err when payload length > 64 bytes");
+    }
+
+    #[test]
+    fn build_std_frame_rejects_payload_beyond_classic_limit() {
+        // This directly tests the internal helper: > 8 bytes should be rejected
+        let id: u32 = 0x123;
+        let data = [0u8; 9];
+
+        let res = build_std_frame(id, &data[..]);
+
+        assert!(res.is_err(), "build_std_frame must return Err when payload length > 8 bytes");
+    }
+
+    #[test]
+    fn classify_raw_frame_on_std_buffer_returns_rawstd() {
+        // Build a classical CAN frame using the public constructor.
+        let id: u32 = 0x123;
+        let data: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let raw = CanFrameRaw::new(id, data.len() as u8, 0, 0, data);
+
+        let sz = core::mem::size_of::<CanFrameRaw>();
+        let mut buffer = vec![0u8; sz];
+
+        // SAFETY: we copy the well-formed `CanFrameRaw` into a byte buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                &raw as *const CanFrameRaw as *const u8,
+                buffer.as_mut_ptr(),
+                sz,
+            );
+        }
+
+        let count = isize::try_from(sz).expect("size fits in isize");
+        let frame = classify_raw_frame(&buffer[..], count);
+
+        match frame {
+            CanAnyFrame::RawStd(decoded) => {
+                // Check that ID and length are preserved
+                assert_eq!(decoded.get_len() as usize, data.len());
+                assert_eq!(
+                    decoded.get_id(),
+                    id,
+                    "decoded classical frame must preserve the original identifier"
+                );
+                assert_eq!(
+                    &decoded.get_data()[..data.len()],
+                    &data[..],
+                    "decoded payload must match the original"
+                );
+            },
+            _ => panic!("expected RawStd from classify_raw_frame for classical CAN buffer"),
+        }
+    }
+
+    #[test]
+    fn classify_raw_frame_on_fd_buffer_returns_rawfd() {
+        // Build a CAN FD frame using the public constructor.
+        let id: u32 = 0x18DAF110;
+        let canid = normalize_can_id(id);
+
+        let mut data = [0u8; 64];
+        let payload: [u8; 12] = [0xAA; 12];
+        data[..payload.len()].copy_from_slice(&payload);
+
+        let raw_fd = CanFdFrameRaw::new(canid, payload.len() as u8, 0, 0, 0, data);
+
+        let sz = core::mem::size_of::<CanFdFrameRaw>();
+        let mut buffer = vec![0u8; sz];
+
+        // SAFETY: copy the well-formed `CanFdFrameRaw` into the byte buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                &raw_fd as *const CanFdFrameRaw as *const u8,
+                buffer.as_mut_ptr(),
+                sz,
+            );
+        }
+
+        let count = isize::try_from(sz).expect("size fits in isize");
+        let frame = classify_raw_frame(&buffer[..], count);
+
+        match frame {
+            CanAnyFrame::RawFd(decoded) => {
+                assert_eq!(
+                    decoded.get_len() as usize,
+                    payload.len(),
+                    "decoded FD length must match the original payload length"
+                );
+                assert_eq!(
+                    decoded.get_id(),
+                    id,
+                    "decoded FD identifier must match the original identifier bits"
+                );
+                assert_eq!(
+                    &decoded.get_data()[..payload.len()],
+                    &payload[..],
+                    "decoded FD payload must match the original"
+                );
+            },
+            _ => panic!("expected RawFd from classify_raw_frame for CAN FD buffer"),
+        }
+    }
+
+    #[test]
+    fn classify_raw_frame_with_invalid_size_returns_error() {
+        // Build a buffer with an invalid size (neither classic nor FD).
+        let buffer = [0xFFu8; 3];
+        let count = isize::try_from(buffer.len()).expect("size fits in isize");
+
+        let frame = classify_raw_frame(&buffer[..], count);
+
+        match frame {
+            CanAnyFrame::Err(err) => {
+                let msg = format!("{err}");
+                assert!(
+                    msg.contains("can-invalid-frame"),
+                    "error should mention 'can-invalid-frame', got: {msg}"
+                );
+            },
+            _ => panic!("expected Err(CanError) for invalid frame size"),
+        }
     }
 }

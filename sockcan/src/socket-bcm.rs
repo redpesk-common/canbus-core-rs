@@ -25,7 +25,7 @@
  * - (Tx side) schedule/periodically send frames (not covered here yet)
  *
  * The code exposes:
- * - `SockCanBmc` trait, implemented by `SockCanHandle`, to open a BCM socket
+ * - `SockCanBcm` trait, implemented by `SockCanHandle`, to open a BCM socket
  *   and to read decoded BCM messages (`get_bcm_frame()`).
  * - `SockBcmCmd` builder to configure RX filters (RxSetup / RxDelete), timers,
  *   multiplex filters, and to query BCM state (RxRead).
@@ -300,7 +300,7 @@ struct CanBcmHeader(cglue::bcm_msg_head);
 
 /// A decoded message coming from a SocketCAN Broadcast Manager (BCM) socket.
 ///
-/// This struct is returned by [`SockCanBmc::get_bcm_frame`] and bundles:
+/// This struct is returned by [`SockCanBcm::get_bcm_frame`] and bundles:
 /// - the **BCM opcode** that describes why the kernel notified us (e.g. `RxChanged`,
 ///   `RxStatus`, `RxTimeout`, …),
 /// - the **reception metadata** (timestamp and interface index) in [`CanRecvInfo`],
@@ -434,7 +434,7 @@ impl SockBcmMsg {
 /// - reading one decoded BCM message from that socket (header + optional CAN/CAN-FD frame).
 ///
 /// Implemented by [`SockCanHandle`].
-pub trait SockCanBmc {
+pub trait SockCanBcm {
     /// Opens a CAN BCM (Broadcast Manager) socket on the given interface with the
     /// requested timestamping mode.
     ///
@@ -497,7 +497,7 @@ pub trait SockCanBmc {
     fn get_bcm_frame(&self) -> SockBcmMsg;
 }
 
-impl SockCanBmc for SockCanHandle {
+impl SockCanBcm for SockCanHandle {
     /// Opens a Linux SocketCAN **Broadcast Manager** (BCM) socket and binds it to a CAN interface.
     ///
     /// This constructor wraps the sequence:
@@ -618,14 +618,9 @@ impl SockCanBmc for SockCanHandle {
         // We deliberately avoid zero-initializing here to not pay the extra memset(),
         // and we are careful to never read from bytes that were not written by recvmsg().
 
-        // Precompute sizes in both usize (for copies) and isize (to compare with info.count).
-        let sz_hdr_usize = core::mem::size_of::<CanBcmHeader>();
-        let sz_std_usize = core::mem::size_of::<CanBcmOneMsg>();
-        let sz_fd_usize = core::mem::size_of::<CanFdBcmOneMsg>();
-
-        let sz_hdr = isize::try_from(sz_hdr_usize).unwrap_or(isize::MAX);
-        let sz_std = isize::try_from(sz_std_usize).unwrap_or(isize::MAX);
-        let sz_fd = isize::try_from(sz_fd_usize).unwrap_or(isize::MAX);
+        let sz_hdr = core::mem::size_of::<CanBcmHeader>() as isize;
+        let sz_std = core::mem::size_of::<CanBcmOneMsg>() as isize;
+        let sz_fd = core::mem::size_of::<CanFdBcmOneMsg>() as isize;
 
         let mut storage =
             core::mem::MaybeUninit::<[u8; mem::size_of::<CanFdBcmOneMsg>()]>::uninit();
@@ -635,7 +630,7 @@ impl SockCanBmc for SockCanHandle {
 
         // Read raw bytes from the socket into `buffer`.
         let info = self.get_raw_frame(buffer);
-        let one_msg = unsafe { &*(&buffer as *const _ as *const CanBcmOneMsg) };
+        let one_msg = unsafe { &*(buffer as *const _ as *const CanBcmOneMsg) };
 
         // If we didn't even get a full header, we can't safely decode anything.
         if info.count < sz_hdr {
@@ -655,10 +650,10 @@ impl SockCanBmc for SockCanHandle {
         let can_any_frame = if info.count == sz_std {
             CanAnyFrame::from(&one_msg.0.frame as *const _ as *const CanFrameRaw)
         } else if info.count == sz_fd {
-            let one_msg = unsafe { &*(&buffer as *const _ as *const CanFdBcmOneMsg) };
+            let one_msg = unsafe { &*(buffer as *const _ as *const CanFdBcmOneMsg) };
             CanAnyFrame::from(&one_msg.0.frame as *const _ as *const CanFdFrameRaw)
         } else if info.count == sz_hdr {
-            let header = unsafe { &*(&buffer as *const _ as *const CanBcmHeader) };
+            let header = unsafe { &*(buffer as *const _ as *const CanBcmHeader) };
             CanAnyFrame::None(header.0.can_id)
         } else {
             CanAnyFrame::Err(CanError::new("bcm-invalid-frame", cglue::get_perror()))
@@ -1139,7 +1134,7 @@ mod tests {
         match SockCanHandle::open_bcm(dev, CanTimeStamp::CLASSIC) {
             Ok(s) => Ok(s),
             Err(e) => {
-                eprintln!("[socket-bmc] skipping test (cannot open {}): {}", dev, e);
+                eprintln!("[socket-bcm] skipping test (cannot open {}): {}", dev, e);
                 Err(())
             },
         }

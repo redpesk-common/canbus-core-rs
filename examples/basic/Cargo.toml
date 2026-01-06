@@ -35,7 +35,7 @@ name = "load-can-dump"
 path = "src/load-can-dump.rs"
 
 [[bin]]
-name = "can-bmc"
+name = "can-bcm"
 path = "src/read-bcm.rs"
 
 [[bin]]

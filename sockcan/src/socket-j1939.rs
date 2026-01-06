@@ -13,15 +13,15 @@
  *    https://www.engr.colostate.edu/~jdaily/J1939/candata.html
  *
 */
-use log::{debug, warn};
+#[cfg(debug_assertions)]
+use log::debug;
+use log::warn;
 
 use super::cglue;
 use crate::prelude::*;
 use std::cell::{RefCell, RefMut};
 use std::mem::{self};
 
-const MAX_N2K_FAST_SZ: u16 = 223; // Max N2K data with 32 packets
-const MAX_N2K_PACK_SZ: isize = 8; // Individual packet are 8 bytes
 const MAX_J1939_PKG_SZ: u32 = cglue::can_J1939_x_MAX_TP_PACKET_SIZE;
 
 pub struct SockJ1939Ecu {
@@ -161,9 +161,17 @@ impl SockCanJ1939 for SockCanHandle {
         SockCanHandle: CanIFaceFrom<T>,
     {
         // Safer: fall back to i32::MAX if the constant doesn't fit
-        let pf_can = i32::try_from(cglue::can_SOCK_x_PF_CAN).unwrap_or(i32::MAX);
-        let dgram = i32::try_from(cglue::can_SOCK_x_DGRAM).unwrap_or(i32::MAX);
-        let j1939 = i32::try_from(cglue::can_SOCK_x_J1939).unwrap_or(i32::MAX);
+        fn const_i32<T>(value: T, uid: &'static str) -> Result<i32, CanError>
+        where
+            i32: TryFrom<T>,
+        {
+            i32::try_from(value).map_err(|_| CanError::new(uid, "FFI constant does not fit in i32"))
+        }
+
+        let pf_can = const_i32(cglue::can_SOCK_x_PF_CAN, "sockj1939-const-pf_can")?;
+        let dgram = const_i32(cglue::can_SOCK_x_DGRAM, "sockj1939-const-dgram")?;
+        let j1939 = const_i32(cglue::can_SOCK_x_J1939, "sockj1939-const-j1939")?;
+
         let sockfd = unsafe { cglue::socket(pf_can, dgram, j1939) };
 
         if sockfd < 0 {
@@ -286,14 +294,61 @@ impl SockCanJ1939 for SockCanHandle {
                     "can-recv-callback",
                     "(internal) Fail to fet ref_mut".to_string(),
                 )),
-                Ok(callback) => callback.check_frame(&buffer, &info),
+                Ok(callback) => {
+                    let n = match usize::try_from(info.count) {
+                        Ok(n) => n,
+                        Err(_) => {
+                            return SockJ1939Msg {
+                                info,
+                                opcode: SockCanOpCode::RxError(CanError::new(
+                                    "j1939-invalid-len",
+                                    "invalid J1939 payload length",
+                                )),
+                            };
+                        },
+                    };
+
+                    if n > buffer.len() {
+                        return SockJ1939Msg {
+                            info,
+                            opcode: SockCanOpCode::RxError(CanError::new(
+                                "j1939-len-oob",
+                                "J1939 payload length out of bounds",
+                            )),
+                        };
+                    }
+
+                    callback.check_frame(&buffer[..n], &info)
+                },
             };
             SockJ1939Msg { opcode, info }
         } else {
             // in j1939 message len can be anything from 1 to
-            let mut data = buffer.to_vec();
-            let n = usize::try_from(info.count).unwrap_or(0);
-            data.truncate(n);
+            let n = match usize::try_from(info.count) {
+                Ok(n) => n,
+                Err(_) => {
+                    return SockJ1939Msg {
+                        info,
+                        opcode: SockCanOpCode::RxError(CanError::new(
+                            "j1939-invalid-len",
+                            "invalid J1939 payload length",
+                        )),
+                    };
+                },
+            };
+
+            if n > buffer.len() {
+                return SockJ1939Msg {
+                    info,
+                    opcode: SockCanOpCode::RxError(CanError::new(
+                        "j1939-len-oob",
+                        "J1939 payload length out of bounds",
+                    )),
+                };
+            }
+
+            let mut data = Vec::with_capacity(n);
+            data.extend_from_slice(&buffer[..n]);
             SockJ1939Msg { info, opcode: SockCanOpCode::RxRead(data) }
         }
     }
@@ -313,8 +368,6 @@ impl SockJ1939Fast {
     pub fn new(pgn: u32, dbc_len: u16, mut capacity: u16) -> Self {
         if capacity == 0 {
             capacity = dbc_len;
-        } else if u32::from(capacity) > MAX_J1939_PKG_SZ {
-            capacity = MAX_N2K_FAST_SZ;
         }
 
         SockJ1939Fast {
@@ -329,6 +382,8 @@ impl SockJ1939Fast {
 
     pub fn reset(&mut self) {
         self.frame_idx = 0;
+        self.frame_count = 0;
+        self.frame_len = 0;
         self.data.clear();
     }
 
@@ -397,9 +452,10 @@ impl SockJ1939Fast {
             }
 
             if self.data.len() == need {
-                let response = SockCanOpCode::RxRead(self.data.clone());
+                let mut out = Vec::new();
+                core::mem::swap(&mut out, &mut self.data); // move, no copy
                 self.reset();
-                return response;
+                return SockCanOpCode::RxRead(out);
             }
 
             return SockCanOpCode::RxPartial(self.frame_idx);
@@ -418,9 +474,10 @@ impl SockJ1939Fast {
         let need = (self.frame_len as usize).saturating_sub(self.data.len());
         if need == 0 {
             // should not happen, but guard anyway
-            let response = SockCanOpCode::RxRead(self.data.clone());
+            let mut out = Vec::new();
+            core::mem::swap(&mut out, &mut self.data); // move, no copy
             self.reset();
-            return response;
+            return SockCanOpCode::RxRead(out);
         }
 
         let avail = buffer.len().saturating_sub(NEXT_FRAME_PAYLOAD_START);
@@ -432,9 +489,10 @@ impl SockJ1939Fast {
         }
 
         if self.data.len() == self.frame_len as usize {
-            let response = SockCanOpCode::RxRead(self.data.clone());
+            let mut out = Vec::new();
+            core::mem::swap(&mut out, &mut self.data); // move, no copy
             self.reset();
-            return response;
+            return SockCanOpCode::RxRead(out);
         }
 
         // expect next fragment
@@ -447,21 +505,12 @@ pub struct SockJ1939Filters {
     fastpkg: Vec<RefCell<SockJ1939Fast>>,
 }
 
-// NMEA2000 does not use J1939 TP mechanism but in place have a custom FastPacket protocol
-// Reference: https://canboat.github.io/canboat/canboat.html#pgn-126976
-// this protocol uses standard 8 byte frames, with following data usage
-// 1st packet: DATA[8]= LEN[2]+DATA[6] 2nd,... DATA[8]=IDX[1],DATA[7]  (max 32 packets)
 // note: packet should be read in sequence or read fail
 impl SockCanCtrl for SockJ1939Filters {
     fn check_frame(&self, data: &[u8], recv: &CanRecvInfo) -> SockCanOpCode {
         let CanProtoInfo::J1939(info) = recv.proto else {
             return SockCanOpCode::RxInvalid;
         };
-
-        // fast packet should be 8 bytes long
-        if recv.count > MAX_N2K_PACK_SZ {
-            return SockCanOpCode::RxInvalid;
-        }
 
         match self.search_pgn(info.pgn) {
             // if fast packet process partial data, else return msg data as it

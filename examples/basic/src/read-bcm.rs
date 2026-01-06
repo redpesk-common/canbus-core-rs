@@ -11,6 +11,7 @@
 extern crate sockcan;
 use env_logger::Env;
 use sockcan::prelude::*;
+use std::env;
 use std::time::{Duration, Instant};
 
 fn main() -> Result<(), String> {
@@ -18,9 +19,15 @@ fn main() -> Result<(), String> {
     let env = Env::default().default_filter_or("info");
     let _ = env_logger::Builder::from_env(env).format_timestamp_millis().try_init();
 
-    const VCAN: &str = "vcan0";
+    let can_if = {
+        if env::args().len() > 1 {
+            &env::args().nth(1).unwrap()
+        } else {
+            "vcan0"
+        }
+    };
 
-    let sock = match SockCanHandle::open_bcm(VCAN, CanTimeStamp::CLASSIC) {
+    let sock = match SockCanHandle::open_bcm(can_if, CanTimeStamp::CLASSIC) {
         Err(error) => return Err(format!("fail opening candev {error}")),
         Ok(value) => value,
     };

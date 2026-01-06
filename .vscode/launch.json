@@ -19,11 +19,11 @@
             ]
         },
         {
-            "name": "can-bmc",
+            "name": "can-bcm",
             "type": "lldb",
             "preLaunchTask": "sockcan-native-compile",
             "request": "launch",
-            "program": "${env:CARGO_TARGET_DIR}debug/can-bmc",
+            "program": "${env:CARGO_TARGET_DIR}debug/can-bcm",
             "env": {
                 "LD_LIBRARY_PATH": "/usr/local/lib64"
             },

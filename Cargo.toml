@@ -12,4 +12,5 @@ resolver = "2"
 [workspace.package]
 # hérité par les crates avec `license.workspace = true`
 edition = "2021"
+rust-version = "1.82"
 license = "MIT OR Apache-2.0"
