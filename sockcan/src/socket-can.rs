@@ -964,6 +964,9 @@ impl SockCanHandle {
         if rc < 0 {
             Err(CanError::new("can-ifname-fail", cglue::get_perror()))
         } else {
+            // Note: Since rust 1.92 `ifreq.ifr_ifrn.ifrn_name` is guaranteed to be
+            // properly aligned, so the `addr_of!` usage here is safe.
+            #[allow(unused_unsafe)]
             let name_ptr = unsafe {
                 core::ptr::addr_of!(ifreq.ifr_ifrn.ifrn_name).cast::<std::os::raw::c_char>()
             };

@@ -13,4 +13,4 @@ resolver = "2"
 # hérité par les crates avec `license.workspace = true`
 edition = "2021"
 rust-version = "1.82"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-only"

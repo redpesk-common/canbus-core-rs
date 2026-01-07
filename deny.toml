@@ -14,4 +14,5 @@ allow = [
   "Unicode-3.0",   # required by unicode-ident
   "BSL-1.0",       # Boost
   "Zlib",
+  "GPL-3.0-only",
 ]
