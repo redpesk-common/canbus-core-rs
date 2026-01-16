@@ -12,7 +12,7 @@ serde_json={ version= "1.0", optional = true }
 lib_sockcan= {path ="../../sockcan"}
 
 [build-dependencies]
-dbcparser = { path = "../../../canforge-rs/dbcparser" }
+dbcparser = { git = "https://github.com/redpesk-common/canforge-rs.git", branch = "master" }
 
 [[bin]]
 name = "can-model3"
