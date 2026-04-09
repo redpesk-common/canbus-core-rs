@@ -43,6 +43,7 @@ use std::ffi::CStr;
 use std::ffi::CString;
 use std::io;
 use std::mem;
+use std::os::raw::c_char;
 
 const MAX_ERROR_LEN: usize = 256;
 
@@ -109,7 +110,7 @@ pub fn get_time(format: &str) -> Result<String, ()> {
     };
     let time = unsafe { time(std::ptr::null_mut::<time_t>()) };
     let locale = unsafe { localtime(&raw const time) };
-    let mut buffer = [0_i8; 64];
+    let mut buffer: [c_char; 128] = [0; 128];
     unsafe { strftime(buffer.as_mut_ptr(), buffer.len(), fmt.as_ptr(), locale) };
     let cstring = unsafe { CStr::from_ptr(buffer.as_ptr()) };
     let slice = match cstring.to_str() {
